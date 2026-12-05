@@ -407,6 +407,8 @@ function renderNowPlaying() {
   }
   $("editLine").textContent = S.ver === "full" ? t.label || "Full song" : "Original TikTok sound";
   $("editLine").classList.toggle("is-clip", S.ver !== "full");
+  $("toClip").hidden = !(S.ver === "full" && t.clipOffset != null);
+  $("toClip").setAttribute("aria-label", `Skip to the TikTok part, at ${fmt(t.clipOffset || 0)}`);
 
   const rep = S.settings.repeat === "one";
   $("repeat").setAttribute("aria-pressed", String(rep));
@@ -561,7 +563,14 @@ function confirmDelete(t) {
   ]);
 }
 
-async function deleteSong(t) {
+/** The same TikTok shared again (TikTok makes a new link each time): carry on with the song you already have. */
+async function keepOriginal(dup, keep) {
+  if (!keep.hasClip && dup.streamUrl) await patch(keep, { streamUrl: dup.streamUrl, streamExpires: dup.streamExpires });
+  if (dup.id === S.currentId) await playTrack(keep.id, { ver: "clip", at: audio.currentTime, autoplay: !audio.paused });
+  await deleteSong(dup, `“${keep.title}” was already in your library`);
+}
+
+async function deleteSong(t, message = "Deleted") {
   if (t.id === S.currentId) {
     audio.pause();
     audio.removeAttribute("src");
@@ -574,7 +583,7 @@ async function deleteSong(t) {
   await DB.deleteTrack(t.id);
   const pending = await DB.getKV("forget", []);
   await DB.setKV("forget", [...pending, t.id]);
-  toast("Deleted");
+  toast(message);
   renderAll();
   sync();
 }
@@ -711,7 +720,8 @@ async function sync() {
     }
     const { jobs } = await PC.jobs(base);
     const byId = new Map(jobs.map((j) => [j.id, j]));
-    for (const t of S.tracks) {
+    let twin;
+    for (const t of [...S.tracks]) {
       const j = byId.get(t.id);
       if (!j) {
         if (t.status === "queued" || t.status === "working") await patch(t, { status: "waiting" }); // PC forgot it: send again
@@ -721,6 +731,8 @@ async function sync() {
         await patch(t, { status: j.status, step: j.step || 0, stepText: j.stepText, title: j.title || t.title, artist: j.artist || t.artist });
       } else if (j.status === "failed" && t.status !== "failed" && t.status !== "waiting") {
         await patch(t, { status: "failed", error: j.error });
+      } else if (j.status === "done" && (twin = j.twins?.map((id) => S.tracks.find((x) => x.id === id)).find(Boolean))) {
+        await keepOriginal(t, twin);
       } else if (j.status === "done" && j.files && Object.keys(j.files).length) {
         await collect(base, t, j);
       } else if (j.status === "done" && ACTIVE.has(t.status) && t.status !== "waiting") {
@@ -852,6 +864,10 @@ function wire() {
   $("prev").addEventListener("click", () => (audio.currentTime > 3 ? jump(0) : step(-1)));
   $("next").addEventListener("click", () => step(1));
   $("versions").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b && !b.disabled) switchVersion(b.dataset.ver); });
+  $("toClip").addEventListener("click", () => {
+    jump(current()?.clipOffset ?? audio.currentTime);
+    if (audio.paused) audio.play().catch(() => {});
+  });
   $("repeat").addEventListener("click", async () => {
     S.settings.repeat = S.settings.repeat === "one" ? "all" : "one";
     audio.loop = S.settings.repeat === "one";

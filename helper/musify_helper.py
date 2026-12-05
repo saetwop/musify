@@ -269,6 +269,7 @@ def resolve_tiktok(url):
         "musicAuthor": music.get("authorName", ""),
         "suggested": item.get("suggestedWords") or [],
         "creator": (item.get("author") or {}).get("uniqueId", ""),
+        "videoId": str(item.get("id") or ""),
         "covers": [video.get("cover"), video.get("originCover"), music.get("coverLarge")],
     }
 
@@ -499,6 +500,12 @@ def update(tid, **kw):
         save_library()
 
 
+def twins_of(tid, video_id):
+    """Other songs from the same TikTok post: TikTok makes a new share link every time, so the phone can keep one."""
+    with lock:
+        return [r["id"] for r in library.values() if video_id and r["id"] != tid and r.get("videoId") == video_id]
+
+
 def step(tid, i):
     update(tid, status="working", step=i, stepText=STEPS[i])
 
@@ -631,7 +638,8 @@ def process(tid, mode):
             download_clip(rec["tiktokUrl"], info, clip)
         clip_audio = load_audio(clip)
         clip_rms = float(np.sqrt((load_audio(clip, SR, 2) ** 2).mean())) or 0.1
-        meta = {"clipDuration": round(len(clip_audio) / ASR, 2), "creator": info["creator"]}
+        meta = {"clipDuration": round(len(clip_audio) / ASR, 2), "creator": info["creator"],
+                "videoId": info["videoId"], "twins": twins_of(tid, info["videoId"])}
         tiktok_names = {"title": title_from_tiktok(info), "artist": clean_text(info["musicAuthor"]) or "@" + info["creator"]}
 
         if mode == "clip":
@@ -678,6 +686,12 @@ def process(tid, mode):
 
 
 def worker():
+    for tid, rec in list(library.items()):  # songs saved before posts were tagged, so re-shares of them are spotted too
+        if "videoId" not in rec and rec.get("tiktokUrl"):
+            try:
+                update(tid, videoId=resolve_tiktok(rec["tiktokUrl"])["videoId"])
+            except Exception as e:
+                log("  couldn't tag", tid, e)
     while True:
         tid, mode = work_q.get()
         log("working on", tid, f"({mode})")
@@ -856,6 +870,8 @@ def selftest():
         i = int(t * ASR)
         other[i:i + 400] += rng2.standard_normal(400) * np.exp(-np.arange(400) / 80)
     assert clip_match(clip, other)[0] < REBUILD_MIN
+    library.update({"a": {"id": "a", "videoId": "7"}, "b": {"id": "b", "videoId": "8"}})
+    assert twins_of("new", "7") == ["a"] and twins_of("a", "7") == [] and twins_of("new", "") == []
     print("selftest ok")
 
 
