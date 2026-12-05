@@ -354,17 +354,8 @@ svg { width: 24px; height: 24px; display: block; }
 }
 .versions button[aria-checked="true"] { background: rgb(255 255 255 / 0.14); color: var(--text); }
 .versions button:disabled { opacity: 0.4; cursor: default; }
-.np-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 2px; }
-.skip-pill {
-  position: relative; display: inline-flex; align-items: center; gap: 6px; height: 31px; padding: 0 12px; border-radius: 999px;
-  font-size: 13px; font-weight: 700; color: var(--text); background: rgb(255 255 255 / 0.1);
-  transition: transform 160ms var(--out), background 160ms;
-}
-.skip-pill::after { content: ""; position: absolute; inset: -7px -2px; } /* 44px tap target */
-.skip-pill:active { transform: scale(0.95); background: rgb(255 255 255 / 0.16); }
-.skip-pill svg { width: 14px; height: 14px; color: color-mix(in srgb, var(--aura) 45%, white); }
 .edit-pill {
-  display: inline-flex; align-items: center; max-width: 100%; margin: 0; padding: 6px 12px; border-radius: 999px;
+  display: inline-flex; align-items: center; max-width: 100%; margin: 12px 0 2px; padding: 6px 12px; border-radius: 999px;
   font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   background: color-mix(in srgb, var(--aura) 20%, transparent); color: color-mix(in srgb, var(--aura) 38%, white);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--aura) 30%, transparent);
@@ -374,11 +365,14 @@ svg { width: 24px; height: 24px; display: block; }
 .scrub { margin: 16px 0 6px; }
 .scrub input {
   -webkit-appearance: none; appearance: none; width: 100%; height: 30px; margin: 0; background: transparent; cursor: pointer;
-  --p: 0%;
+  --p: 0%; --s0: 0%; --s1: 0%; /* --s0..--s1: where the TikTok part sits in the full song */
+  --band: color-mix(in srgb, color-mix(in srgb, var(--aura) 70%, white) 80%, transparent);
 }
 .scrub input::-webkit-slider-runnable-track {
   height: 5px; border-radius: 5px; transition: height 180ms var(--out);
-  background: linear-gradient(to right, var(--text) var(--p), rgb(255 255 255 / 0.18) var(--p));
+  background:
+    linear-gradient(to right, transparent var(--s0), var(--band) var(--s0) var(--s1), transparent var(--s1)),
+    linear-gradient(to right, var(--text) var(--p), rgb(255 255 255 / 0.18) var(--p));
 }
 .scrub input::-webkit-slider-thumb {
   -webkit-appearance: none; width: 14px; height: 14px; margin-top: -4.5px; border-radius: 50%; background: var(--text);
@@ -388,7 +382,22 @@ svg { width: 24px; height: 24px; display: block; }
 .scrub.dragging input::-webkit-slider-thumb { transform: scale(1.35); margin-top: -2px; }
 .scrub input::-moz-range-track { height: 5px; border-radius: 5px; background: rgb(255 255 255 / 0.18); }
 .scrub input::-moz-range-progress { height: 5px; border-radius: 5px; background: var(--text); }
-.times { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
+.times {
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; min-height: 28px;
+  font-size: 12px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.times #dur { justify-self: end; }
+/* same color as the band on the bar, so it reads as "go to that part" */
+.to-clip {
+  position: relative; display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px 0 9px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 700; letter-spacing: 0.01em; color: color-mix(in srgb, var(--aura) 40%, white);
+  background: color-mix(in srgb, var(--aura) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--aura) 30%, transparent);
+  transition: transform 160ms var(--out), background 160ms;
+}
+.to-clip::after { content: ""; position: absolute; inset: -8px -4px; } /* 44px tap target */
+.to-clip:active { transform: scale(0.95); background: color-mix(in srgb, var(--aura) 26%, transparent); }
+.to-clip svg { width: 15px; height: 15px; }
 
 .transport { display: grid; grid-template-columns: repeat(5, 1fr); align-items: center; justify-items: center; margin: 10px 0 8px; }
 .t-btn { width: 52px; height: 52px; display: grid; place-items: center; border-radius: 50%; color: var(--text); transition: transform 160ms var(--out), opacity 160ms; }

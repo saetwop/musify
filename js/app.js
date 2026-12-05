@@ -407,8 +407,12 @@ function renderNowPlaying() {
   }
   $("editLine").textContent = S.ver === "full" ? t.label || "Full song" : "Original TikTok sound";
   $("editLine").classList.toggle("is-clip", S.ver !== "full");
-  $("toClip").hidden = !(S.ver === "full" && t.clipOffset != null);
-  $("toClip").setAttribute("aria-label", `Skip to the TikTok part, at ${fmt(t.clipOffset || 0)}`);
+  const part = S.ver === "full" && t.clipOffset != null;
+  $("toClip").hidden = !part;
+  $("toClip").setAttribute("aria-label", `Jump to the TikTok part, at ${fmt(t.clipOffset || 0)}`);
+  const pct = (s) => (part && t.fullDuration ? `${Math.min(100, (s / t.fullDuration) * 100)}%` : "0%");
+  $("seek").style.setProperty("--s0", pct(t.clipOffset || 0));
+  $("seek").style.setProperty("--s1", pct((t.clipOffset || 0) + (t.clipDuration || 0)));
 
   const rep = S.settings.repeat === "one";
   $("repeat").setAttribute("aria-pressed", String(rep));
