@@ -529,16 +529,35 @@ svg { width: 24px; height: 24px; display: block; }
 }
 @keyframes fade { from { opacity: 0; } }
 
-/* naming a playlist: drops in from the top, clear of the keyboard */
-.ask .actions-body { top: calc(14px + var(--safe-t)); bottom: auto; animation: drop-in 320ms var(--out) both; }
-.ask .actions-group, .ask .action.cancel { background: #1e1e26; } /* solid: the busy header would show through glass */
-@keyframes drop-in { from { transform: translateY(-28px); opacity: 0; } }
+/* naming a playlist: a card high on the screen, clear of the keyboard */
+.ask {
+  position: fixed; inset: 0; z-index: 60; background: rgb(0 0 0 / 0.6);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); animation: fade 200ms both;
+}
+.ask-card {
+  position: absolute; left: 16px; right: 16px; top: calc(76px + var(--safe-t)); max-width: 440px; margin: 0 auto;
+  padding: 18px; border-radius: 24px; background: #17171d; border: 1px solid var(--line);
+  box-shadow: 0 30px 60px -24px rgb(0 0 0 / 0.9);
+  animation: ask-in 300ms var(--out) both;
+}
+@keyframes ask-in { from { opacity: 0; transform: translateY(-12px) scale(0.97); } }
+.ask-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.ask-art {
+  flex: none; width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center; color: rgb(255 255 255 / 0.92);
+  background: linear-gradient(135deg, var(--aura), var(--aura2));
+  box-shadow: 0 10px 22px -12px var(--aura);
+}
+.ask-art svg { width: 22px; height: 22px; }
+.ask-title { margin: 0; font-size: 21px; font-weight: 800; letter-spacing: -0.02em; }
 .ask input {
-  display: block; width: 100%; height: 54px; padding: 0 18px; border: 0; border-bottom: 1px solid var(--line);
-  background: transparent; font-size: 17px; font-weight: 600; outline: none;
+  display: block; width: 100%; height: 54px; padding: 0 16px; border-radius: 14px;
+  background: var(--surface-2); border: 1px solid var(--line); font-size: 17px; font-weight: 600; outline: none;
+  transition: border-color 200ms, box-shadow 200ms;
 }
 .ask input::placeholder { color: var(--muted); font-weight: 500; }
-.action.save { justify-content: center; width: 100%; border-top: 0; font-weight: 800; color: color-mix(in srgb, var(--aura) 45%, white); }
+.ask input:focus { border-color: color-mix(in srgb, var(--aura) 60%, transparent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--aura) 16%, transparent); }
+.ask-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+.ask-btns .btn { min-height: 48px; }
 
 /* playlist song picker */
 .picker-hint { margin: 0 0 6px; }

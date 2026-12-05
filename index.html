@@ -237,15 +237,18 @@
   </div>
 </section>
 
-<!-- name a playlist (sits at the top so the keyboard never covers it) -->
-<div class="actions ask" id="nameSheet" role="dialog" aria-modal="true" aria-labelledby="nameTitle" hidden>
-  <form class="actions-body" id="nameForm">
-    <div class="actions-group">
-      <p class="actions-title" id="nameTitle">New playlist</p>
-      <input id="nameInput" name="playlist" maxlength="60" placeholder="Playlist name" autocomplete="off" enterkeyhint="done" aria-label="Playlist name">
-      <button class="action save" id="nameSave" type="submit">Create</button>
+<!-- name a playlist (sits high so the keyboard never covers it) -->
+<div class="ask" id="nameSheet" role="dialog" aria-modal="true" aria-labelledby="nameTitle" hidden>
+  <form class="ask-card" id="nameForm">
+    <div class="ask-head">
+      <span class="ask-art" aria-hidden="true"><svg><use href="#i-list"/></svg></span>
+      <h2 class="ask-title" id="nameTitle">New playlist</h2>
     </div>
-    <button class="action cancel" id="nameCancel" type="button">Cancel</button>
+    <input id="nameInput" name="playlist" maxlength="60" placeholder="Give it a name" autocomplete="off" enterkeyhint="done" aria-label="Playlist name">
+    <div class="ask-btns">
+      <button class="btn ghost" id="nameCancel" type="button">Cancel</button>
+      <button class="btn tint" id="nameSave" type="submit">Create</button>
+    </div>
   </form>
 </div>
 
