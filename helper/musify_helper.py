@@ -196,7 +196,7 @@ def align(clip, full, sr=ASR, hop=256):
     for k in np.argsort(c)[::-1][:4000]:
         if all(abs(k - p) > 2 * sr / hop for p in peaks):
             peaks.append(int(k))
-            if len(peaks) == 8:
+            if len(peaks) == 30:
                 break
     k = max(peaks, key=lambda k: similarity(fa, fb[:, k:k + fa.shape[1]]))
     conf = float(c[k] / (np.median(np.abs(c)) + 1e-9))
@@ -472,8 +472,25 @@ def clip_match(clip_audio, full):
     return similarity(band_features(clip_audio), band_features(seg)), off
 
 
+def respeed(x, S):
+    """Play `x` S times faster (pitch moves with it, like a slowed/sped-up edit)."""
+    return np.interp(np.arange(0, len(x) - 1, S), np.arange(len(x)), x)
+
+
+def speed_scan(clip_audio, full):
+    """The speed at which `full` best contains the clip: (similarity, S). Measured, not taken from Shazam,
+    because Shazam often names a sibling recording (the instrumental, a song sampling the same beat)."""
+    best = (0.0, 1.0)
+    for S in np.arange(0.70, 1.37, 0.02):
+        best = max(best, (clip_match(clip_audio, respeed(full, S))[0], float(S)))
+    for S in np.arange(best[1] - 0.016, best[1] + 0.017, 0.004):
+        best = max(best, (clip_match(clip_audio, respeed(full, S))[0], float(S)))
+    return best
+
+
 def find_exact_upload(info, track, S, clip_audio, work):
-    """A YouTube upload whose audio contains this clip unchanged (the edit or mashup itself), or None."""
+    """A YouTube upload whose audio contains this clip unchanged (the edit or mashup itself), or None.
+    Also returns the best upload that matches once re-sped: (similarity, id, title, S) or None."""
     clip_len = len(clip_audio) / ASR
     seen, cands = set(), []
     for q in search_queries(info, track, S):
@@ -487,18 +504,25 @@ def find_exact_upload(info, track, S, clip_audio, work):
             if e.get("id") and e["id"] not in seen and d and clip_len + 15 <= d <= 900:
                 seen.add(e["id"])
                 cands.append((e["id"], e.get("title")))
+    near = None
     for vid, title in cands[:8]:
         try:
             f = download_youtube(vid, work, "worstaudio")  # small download, enough to compare
-            sim, _ = clip_match(clip_audio, load_audio(f))
+            audio = load_audio(f)
             f.unlink(missing_ok=True)
+            sim, _ = clip_match(clip_audio, audio)
         except Exception as e:
             log("  check failed:", vid, e)
             continue
         log(f"  exact check {sim:.3f}  {title}")
         if sim >= EXACT_MIN:
-            return vid, title
-    return None
+            return (vid, title), near
+        if not near or near[0] < 0.85:  # stop scanning once one clearly fits
+            rs, rS = speed_scan(clip_audio, audio)
+            log(f"  at {rS:.3f}x: {rs:.3f}")
+            if rs >= REBUILD_MIN and (not near or rs > near[0]):
+                near = (rs, vid, title, rS)
+    return None, near
 
 
 def verify_source(src, track, work, score):
@@ -586,10 +610,18 @@ def sources(work, rec, info, clip_audio):
     track, S, P = rec.get("_track"), rec["speed"], rec["pitch"]
     exact_release = bool(track) and abs(S - 1) < 0.01 and abs(P - 1) < 0.01
 
+    near = []
+
     def upload():
-        hit = find_exact_upload(info, track, S, clip_audio, work)
+        hit, close = find_exact_upload(info, track, S, clip_audio, work)
+        near.append(close)
         if hit:
             yield download_youtube(hit[0], work), "upload", 1.0, 1.0, hit[0], hit[1]
+
+    def respeeded():  # an upload of the right song that fits once sped up or slowed down (speed measured)
+        if near and near[0]:
+            _, vid, title, rS = near[0]
+            yield download_youtube(vid, work), "respeed", rS, rS, vid, title
 
     def original():
         for score, cid, ctitle, _ in youtube_candidates(track["subtitle"], track["title"]) if track else []:
@@ -606,6 +638,7 @@ def sources(work, rec, info, clip_audio):
     # an unchanged release is the best source; otherwise an upload of the edit itself beats a rebuild
     yield from (original() if exact_release else upload())
     yield from (upload() if exact_release else original())
+    yield from respeeded()
 
 
 def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
@@ -641,6 +674,12 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
             continue
         duration = render_full(src, S, P, wet, work / "full.m4a", clip_rms)
         src.unlink(missing_ok=True)
+        names = {}
+        if kind == "respeed":  # a different song than Shazam named: take its name from the upload
+            artist, _, song = (ytitle or "").partition(" - ")
+            song = re.sub(r"\s*[\(\[][^\)\]]*(audio|official|lyric|video|visuali[sz]er|hq|hd)[^\)\]]*[\)\]]", "", song, flags=re.I)
+            names = {"title": song.strip(), "artist": artist.strip()} if song.strip() else {}
+            kind = "recreated"
         if kind == "release" and wet > 0:  # the release with reverb added on top
             kind = "recreated"
         if kind == "upload":
@@ -652,7 +691,7 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
             label = recreated_label(S, P, wet)
         return {"kind": kind, "label": label, "youtubeId": vid, "youtubeTitle": ytitle, "reverb": wet,
                 "speed": round(S, 4), "pitch": round(P, 4), "clipOffset": offset,
-                "partStart": round(part[0], 2), "partEnd": round(part[1], 2), "fullDuration": round(duration, 2), "note": ""}
+                "partStart": round(part[0], 2), "partEnd": round(part[1], 2), "fullDuration": round(duration, 2), "note": ""} | names
     if rejected:
         return {"note": f"This clip mixes in other audio (like a mashup), and no upload of it was found on "
                         f"YouTube. {rejected} alone wouldn't match it, so only the TikTok clip is saved."}
@@ -909,6 +948,10 @@ def selftest():
     assert twins_of("new", "7") == ["a"] and twins_of("a", "7") == [] and twins_of("new", "") == []
     s0, s1 = matched_part(np.concatenate([other[:5 * ASR], clip[5 * ASR:]]), clip, 12.5)
     assert 17 <= s0 <= 19 and abs(s1 - 27.5) < 0.6, (s0, s1)  # first 5 s don't match: the part starts later
+    sped = respeed(music, 0.9)
+    assert abs(len(sped) - len(music) / 0.9) < 2
+    rs, rS = speed_scan(clip, respeed(music, 1 / 1.1))  # the song slowed down: the clip is it at 1.1x
+    assert rs > REBUILD_MIN and abs(rS - 1.1) < 0.01, (rs, rS)
     print("selftest ok")
 
 
