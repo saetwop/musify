@@ -555,6 +555,8 @@ def save_library():
 
 def update(tid, **kw):
     with lock:
+        if tid not in library:  # deleted in the app (or merged as a re-share) while its job ran
+            return
         library[tid].update(kw, updatedAt=time.time())
         save_library()
 
@@ -757,7 +759,8 @@ def process(tid, mode):
         for f in work.glob("*"):
             if f.name not in ("clip.mp3", "full.m4a", "cover.jpg"):
                 f.unlink(missing_ok=True)
-        log(f"done {tid}: {library[tid].get('status')} {library[tid].get('label', '')}")
+        r = library.get(tid) or {}
+        log(f"done {tid}: {r.get('status', 'deleted')} {r.get('label', '')}")
 
 
 def worker():
@@ -769,8 +772,14 @@ def worker():
                 log("  couldn't tag", tid, e)
     while True:
         tid, mode = work_q.get()
+        if tid not in library:
+            log("skipping", tid, "(deleted in the app)")
+            continue
         log("working on", tid, f"({mode})")
-        process(tid, mode)
+        try:
+            process(tid, mode)
+        except Exception:  # one bad job must never stop the queue
+            traceback.print_exc()
 
 
 def files_of(tid):
@@ -953,6 +962,9 @@ def selftest():
     assert abs(len(sped) - len(music) / 0.9) < 2
     rs, rS = speed_scan(clip, respeed(music, 1 / 1.1))  # the song slowed down: the clip is it at 1.1x
     assert rs > REBUILD_MIN and abs(rS - 1.1) < 0.01, (rs, rS)
+    library.pop("gone", None)
+    update("gone", status="done")  # a song deleted mid-job is ignored, not a crash
+    assert "gone" not in library
     print("selftest ok")
 
 
