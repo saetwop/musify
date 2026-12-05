@@ -428,15 +428,31 @@ def youtube_candidates(artist, title):
     return scored[:3]
 
 
-def download_youtube(vid, work, fmt="bestaudio"):
-    for f in work.glob("src.*"):
+def download_youtube(vid, work, fmt="bestaudio", name="src"):
+    for f in work.glob(f"{name}.*"):
         f.unlink()
-    yt_dlp("-q", "--no-playlist", "-f", fmt, "-o", str(work / "src.%(ext)s"),
+    yt_dlp("-q", "--no-playlist", "-f", fmt, "-o", str(work / f"{name}.%(ext)s"),
            f"https://www.youtube.com/watch?v={vid}")
-    found = list(work.glob("src.*"))
+    found = list(work.glob(f"{name}.*"))
     if not found:
         raise RuntimeError("download produced no file")
     return found[0]
+
+
+def bandwidth(path):
+    """Highest frequency (Hz) with real content, from 20 s mid-song: low-quality uploads stop near 11 kHz."""
+    x = load_audio(path, SR, 1)
+    x = x[len(x) // 3: len(x) // 3 + 20 * SR]
+    spec = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+    loud = np.where(10 * np.log10(spec / (spec.max() + 1e-20) + 1e-20) > -70)[0]
+    return float(np.fft.rfftfreq(len(x), 1 / SR)[loud[-1]]) if len(loud) else 0.0
+
+
+def names_from(ytitle):
+    """{"title", "artist"} from an upload named "Artist - Song (Official Audio)", or {}."""
+    artist, _, song = (ytitle or "").partition(" - ")
+    song = re.sub(r"\s*[\(\[][^\)\]]*(audio|official|lyric|video|visuali[sz]er|hq|hd)[^\)\]]*[\)\]]", "", song, flags=re.I)
+    return {"title": song.strip(), "artist": artist.strip()} if song.strip() and artist.strip() else {}
 
 
 def search_queries(info, track, S):
@@ -493,20 +509,24 @@ def find_exact_upload(info, track, S, clip_audio, work):
     """A YouTube upload whose audio contains this clip unchanged (the edit or mashup itself), or None.
     Also returns the best upload that matches once re-sped: (similarity, id, title, S) or None."""
     clip_len = len(clip_audio) / ASR
-    seen, cands = set(), []
+    per_query = []
     for q in search_queries(info, track, S):
         try:
             data = json.loads(yt_dlp("--flat-playlist", "-J", f"ytsearch5:{q}", timeout=120))
         except Exception as e:
             log("  search failed:", q, e)
             continue
-        for e in data.get("entries") or []:
-            d = e.get("duration")
-            if e.get("id") and e["id"] not in seen and d and clip_len + 15 <= d <= 900:
-                seen.add(e["id"])
-                cands.append((e["id"], e.get("title")))
+        per_query.append([e for e in data.get("entries") or []
+                          if e.get("id") and e.get("duration") and clip_len + 15 <= e["duration"] <= 900])
+    # take each search's results in turn, so one name (Shazam's guess) can't crowd out TikTok's suggestions
+    seen, cands = set(), []
+    for rank in range(5):
+        for results in per_query:
+            if rank < len(results) and results[rank]["id"] not in seen:
+                seen.add(results[rank]["id"])
+                cands.append((results[rank]["id"], results[rank].get("title")))
     near = None
-    for vid, title in cands[:8]:
+    for vid, title in cands[:10]:
         try:
             f = download_youtube(vid, work, "worstaudio")  # small download, enough to compare
             audio = load_audio(f)
@@ -622,9 +642,33 @@ def sources(work, rec, info, clip_audio):
             yield download_youtube(hit[0], work), "upload", 1.0, 1.0, hit[0], hit[1]
 
     def respeeded():  # an upload of the right song that fits once sped up or slowed down (speed measured)
-        if near and near[0]:
-            _, vid, title, rS = near[0]
-            yield download_youtube(vid, work), "respeed", rS, rS, vid, title
+        if not (near and near[0]):
+            return
+        sim, vid, title, rS = near[0]
+        # the upload that matched may be a poor copy (sound cut off near 11 kHz, duller still once slowed):
+        # try the song's official uploads too and keep the widest-sounding copy of the same recording
+        names, best = names_from(title), None
+        cands = [(vid, title)]
+        if names:
+            try:
+                cands += [(c, t) for _, c, t, _ in youtube_candidates(names["artist"], names["title"]) if c != vid]
+            except Exception as e:
+                log("  search failed:", e)
+        for i, (cid, ctitle) in enumerate(cands[:4]):
+            try:
+                f = download_youtube(cid, work, name=f"cand{i}")
+                if i and clip_match(clip_audio, respeed(load_audio(f), rS))[0] < sim - 0.05:
+                    log(f"  not the same recording: {ctitle}")
+                    continue
+                bw = bandwidth(f)
+            except Exception as e:
+                log("  copy check failed:", cid, e)
+                continue
+            log(f"  {ctitle}: sound up to {bw:.0f} Hz")
+            if not best or bw > best[0] + 500:
+                best = (bw, f, cid, ctitle)
+        if best:
+            yield best[1], "respeed", rS, rS, best[2], best[3]
 
     def original():
         for score, cid, ctitle, _ in youtube_candidates(track["subtitle"], track["title"]) if track else []:
@@ -679,9 +723,7 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
         src.unlink(missing_ok=True)
         names = {}
         if kind == "respeed":  # a different song than Shazam named: take its name from the upload
-            artist, _, song = (ytitle or "").partition(" - ")
-            song = re.sub(r"\s*[\(\[][^\)\]]*(audio|official|lyric|video|visuali[sz]er|hq|hd)[^\)\]]*[\)\]]", "", song, flags=re.I)
-            names = {"title": song.strip(), "artist": artist.strip()} if song.strip() else {}
+            names = names_from(ytitle)
             kind = "recreated"
         if kind == "release" and wet > 0:  # the release with reverb added on top
             kind = "recreated"
@@ -965,6 +1007,7 @@ def selftest():
     library.pop("gone", None)
     update("gone", status="done")  # a song deleted mid-job is ignored, not a crash
     assert "gone" not in library
+    assert names_from("Heidi Montag - I'll Do It (Official Audio)") == {"title": "I'll Do It", "artist": "Heidi Montag"}
     print("selftest ok")
 
 
