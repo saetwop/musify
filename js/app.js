@@ -460,6 +460,7 @@ function trackMenu(t) {
   }
   items.push({ label: "About this version", icon: "more", run: () => (isCur ? openNowPlaying() : playTrack(t.id, { open: true, autoplay: false })) });
   if (findLabel(t)) items.push({ label: findLabel(t), icon: "search", run: () => findFull(t) });
+  if (t.hasFull) items.push({ label: "Wrong version? Search again", icon: "refresh", run: () => searchAgain(t) });
   if (t.hasFull) items.push({ label: "Remove full song from phone", icon: "trash", run: () => removeFull(t) });
   items.push({ label: "Open on TikTok", icon: "link", run: () => window.open(t.tiktokUrl, "_blank", "noopener") });
   items.push({ label: "Delete from Musify", icon: "trash", danger: true, run: () => confirmDelete(t) });
@@ -490,13 +491,20 @@ async function deleteSong(t) {
   sync();
 }
 
-async function removeFull(t) {
+async function removeFull(t, quiet = false) {
   if (t.id === S.currentId && S.ver === "full") await switchVersion("clip");
   dropUrl(t, "full");
   await DB.deleteBlob(`${t.id}:full`);
   await patch(t, { hasFull: false, fullBytes: 0, fullCleared: true });
-  toast("Full song removed. The clip stays.");
+  if (!quiet) toast("Full song removed. The clip stays.");
   renderAll();
+}
+
+/** Throw away a wrong full song and search from scratch (not a rebuild of the same source). */
+async function searchAgain(t) {
+  await removeFull(t, true);
+  await patch(t, { fullCleared: false, youtubeId: null, youtubeTitle: null, note: "" });
+  await findFull(t);
 }
 
 /** The only way a full song gets made: the user asked for it. */

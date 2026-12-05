@@ -49,10 +49,10 @@ VERSION_WORDS = ("slowed", "sped up", "speed up", "reverb", "nightcore", "remix"
                  "8d", "bass boosted", "hour", "loop", "instrumental", "karaoke", "lyrics video")
 ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 # Match scores (similarity of the clip to the same moment of a candidate song). Calibrated on real runs:
-# the exact BABY release scored 0.96, a rebuilt slowed+reverb edit 0.88. Rebuilt songs below REBUILD_MIN
-# don't really sound like the clip (mashups, heavy talking), so they are not saved. Calibrated in --selftest notes.
+# exact BABY release 0.96, exact mashup upload 0.94, rebuilt slowed+reverb edit 0.88; the same beat with a
+# different singer 0.71-0.72, a different mashup 0.48. Songs below REBUILD_MIN are not saved.
 EXACT_MIN = 0.90
-REBUILD_MIN = 0.75
+REBUILD_MIN = 0.80
 GENERIC_TAGS = {"fyp", "foryou", "foryoupage", "fy", "fypシ", "viral", "trending", "trend", "song", "songs", "music",
                 "edit", "edits", "tiktok", "xyzbca", "abcxyz", "explore", "capcut", "lyrics", "audio", "sound",
                 "sounds", "speedsongs", "slowedsongs", "tipografia", "typography"}
@@ -540,7 +540,8 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
         if conf >= 4:
             seg = dry[int(offset * ASR): int(offset * ASR) + len(clip_audio)]
             if kind == "upload":
-                best = similarity(band_features(clip_audio), band_features(seg))
+                best = 1.0  # already proven by find_exact_upload; long extended mixes repeat sections, so a
+                # second alignment can land on a near-copy of the chorus and score lower than the real match
             else:
                 wet, scores = estimate_reverb(clip_audio, seg)
                 best = max(scores)
