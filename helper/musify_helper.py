@@ -243,6 +243,20 @@ def similarity(fa, fb):
     return float(np.mean(parts[1:]))
 
 
+def matched_part(clip, segment, offset, sr=ASR, hop=256):
+    """(start, end) seconds in the full song of the stretch that really sounds like the clip. Edits often open
+    with a different section (Into You's first 10 s come from elsewhere), so the clip's start isn't it."""
+    fc, fs = band_features(clip, sr), band_features(segment, sr)
+    b = int(2 * sr / hop)  # 2 s windows
+    n = min(fc.shape[1], fs.shape[1]) // b
+    good = [correlation(fc[:, j * b:(j + 1) * b], fs[:, j * b:(j + 1) * b]) >= 0.75 for j in range(n)]
+    runs = [j for j in range(n - 1) if good[j] and good[j + 1]]  # two good windows in a row, not a fluke
+    if not runs:
+        return offset, offset + len(clip) / sr
+    end = len(clip) / sr if runs[-1] + 2 == n else (runs[-1] + 2) * b * hop / sr  # matched to the end
+    return offset + runs[0] * b * hop / sr, offset + end
+
+
 def estimate_reverb(clip, segment, sr=ASR):
     """Pick the wet level whose rendering of the aligned segment looks most like the clip."""
     ir = make_ir(sr, channels=1)[0]
@@ -609,7 +623,7 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
         step(tid, 3)
         dry = load_audio(src, ASR, 1, speed_filter(S, P))
         offset, conf = align(clip_audio, dry)
-        wet, best = 0.0, 0.0
+        wet, best, part = 0.0, 0.0, (offset, offset + len(clip_audio) / ASR)
         if conf >= 4:
             seg = dry[int(offset * ASR): int(offset * ASR) + len(clip_audio)]
             if kind == "upload":
@@ -618,6 +632,7 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
             else:
                 wet, scores = estimate_reverb(clip_audio, seg)
                 best = max(scores)
+            part = matched_part(clip_audio, seg, offset)
         log(f"  {kind} {ytitle}: clip at {offset:.1f}s, confidence {conf:.1f}, match {best:.3f}, reverb {wet}")
         if best < REBUILD_MIN:  # this song alone doesn't sound like the clip: a mashup, or heavy talking
             src.unlink(missing_ok=True)
@@ -637,7 +652,7 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
             label = recreated_label(S, P, wet)
         return {"kind": kind, "label": label, "youtubeId": vid, "youtubeTitle": ytitle, "reverb": wet,
                 "speed": round(S, 4), "pitch": round(P, 4), "clipOffset": offset,
-                "fullDuration": round(duration, 2), "note": ""}
+                "partStart": round(part[0], 2), "partEnd": round(part[1], 2), "fullDuration": round(duration, 2), "note": ""}
     if rejected:
         return {"note": f"This clip mixes in other audio (like a mashup), and no upload of it was found on "
                         f"YouTube. {rejected} alone wouldn't match it, so only the TikTok clip is saved."}
@@ -892,6 +907,8 @@ def selftest():
     assert clip_match(clip, other)[0] < REBUILD_MIN
     library.update({"a": {"id": "a", "videoId": "7"}, "b": {"id": "b", "videoId": "8"}})
     assert twins_of("new", "7") == ["a"] and twins_of("a", "7") == [] and twins_of("new", "") == []
+    s0, s1 = matched_part(np.concatenate([other[:5 * ASR], clip[5 * ASR:]]), clip, 12.5)
+    assert 17 <= s0 <= 19 and abs(s1 - 27.5) < 0.6, (s0, s1)  # first 5 s don't match: the part starts later
     print("selftest ok")
 
 

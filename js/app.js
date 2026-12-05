@@ -315,12 +315,13 @@ async function playTrack(id, { ver, at = 0, autoplay = true, open = false, from 
 
 /** Tapping a song: the one already loaded keeps its place (and resumes if paused); any other starts fresh. */
 function openTrack(t, from) {
+  const minimized = !$("mini").hidden; // something's already playing in the bar: stay there, the bar opens it
   if (t.id === S.currentId && audio.src) {
     if (audio.paused) audio.play().catch(() => {});
-    openNowPlaying(from);
+    if (!minimized) openNowPlaying(from);
     return;
   }
-  playTrack(t.id, { open: true, from });
+  playTrack(t.id, { open: !minimized, from });
 }
 
 function togglePlay() {
@@ -381,6 +382,9 @@ function fact(label, value) {
   return value ? [h("dt", {}, label), h("dd", {}, value)] : [];
 }
 
+/** Where the TikTok part sits in the full song: the stretch that matched (an edit can open with another section). */
+const partOf = (t) => [t.partStart ?? t.clipOffset ?? 0, t.partEnd ?? (t.clipOffset ?? 0) + (t.clipDuration || 0)];
+
 function renderNowPlaying() {
   const t = current();
   if (!t) return;
@@ -409,10 +413,11 @@ function renderNowPlaying() {
   $("editLine").classList.toggle("is-clip", S.ver !== "full");
   const part = S.ver === "full" && t.clipOffset != null;
   $("toClip").hidden = !part;
-  $("toClip").setAttribute("aria-label", `Jump to the TikTok part, at ${fmt(t.clipOffset || 0)}`);
+  const [p0, p1] = partOf(t);
+  $("toClip").setAttribute("aria-label", `Jump to the TikTok part, at ${fmt(p0)}`);
   const pct = (s) => (part && t.fullDuration ? `${Math.min(100, (s / t.fullDuration) * 100)}%` : "0%");
-  $("seek").style.setProperty("--s0", pct(t.clipOffset || 0));
-  $("seek").style.setProperty("--s1", pct((t.clipOffset || 0) + (t.clipDuration || 0)));
+  $("seek").style.setProperty("--s0", pct(p0));
+  $("seek").style.setProperty("--s1", pct(p1));
 
   const rep = S.settings.repeat === "one";
   $("repeat").setAttribute("aria-pressed", String(rep));
@@ -673,7 +678,7 @@ function schedule() {
 
 async function collect(base, t, job) {
   const meta = {};
-  for (const k of ["title", "artist", "kind", "label", "speed", "pitch", "reverb", "clipOffset", "clipDuration",
+  for (const k of ["title", "artist", "kind", "label", "speed", "pitch", "reverb", "clipOffset", "partStart", "partEnd", "clipDuration",
     "fullDuration", "appleMusicUrl", "youtubeId", "youtubeTitle", "creator"]) if (job[k] !== undefined && job[k] !== null && job[k] !== "") meta[k] = job[k];
   meta.note = job.note || "";
   await patch(t, { ...meta, status: "saving", step: 4 });
@@ -764,7 +769,7 @@ async function restoreFromPc() {
       // brings back the clip; full songs come back only when you tap "Get full song again"
       const t = { id: j.id, tiktokUrl: j.tiktokUrl, addedAt: (j.addedAt || Date.now() / 1000) * 1000, title: j.title || "TikTok sound",
         artist: j.artist || "", kind: j.kind, label: j.label, speed: j.speed, pitch: j.pitch, reverb: j.reverb,
-        clipOffset: j.clipOffset, youtubeId: j.youtubeId, youtubeTitle: j.youtubeTitle,
+        clipOffset: j.clipOffset, partStart: j.partStart, partEnd: j.partEnd, youtubeId: j.youtubeId, youtubeTitle: j.youtubeTitle,
         fullCleared: !!j.youtubeId, status: "waiting", want: "clip", step: 0 };
       S.tracks.push(t);
       await DB.putTrack(t);
@@ -869,7 +874,8 @@ function wire() {
   $("next").addEventListener("click", () => step(1));
   $("versions").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b && !b.disabled) switchVersion(b.dataset.ver); });
   $("toClip").addEventListener("click", () => {
-    jump(current()?.clipOffset ?? audio.currentTime);
+    const t = current();
+    jump(t?.clipOffset != null ? partOf(t)[0] : audio.currentTime);
     if (audio.paused) audio.play().catch(() => {});
   });
   $("repeat").addEventListener("click", async () => {
