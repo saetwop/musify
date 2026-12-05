@@ -1,0 +1,807 @@
+import * as DB from "./db.js";
+import * as PC from "./pc.js";
+import { auraFromBlob, auraFromId } from "./color.js";
+
+const $ = (id) => document.getElementById(id);
+const audio = $("audio");
+const ms = "mediaSession" in navigator ? navigator.mediaSession : null;
+const STATIONS = ["TikTok", "Identify", "Find", "Match", "Ready"];
+const ACTIVE = new Set(["waiting", "queued", "working", "saving"]);
+const DEFAULTS = { helperUrl: "", capMB: 500, repeat: "one" };
+
+const S = {
+  tracks: [],
+  settings: { ...DEFAULTS },
+  filter: "all",
+  query: "",
+  currentId: null,
+  ver: "full",
+  pc: "unset",
+  urls: new Map(), // object URLs for blobs, keyed "id:kind"
+};
+
+// ---------------------------------------------------------------- helpers
+
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "style") el.style.cssText = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+const fmt = (s) => (Number.isFinite(s) && s >= 0 ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "0:00");
+const mb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`);
+const bytesOf = (t) => (t.clipBytes || 0) + (t.fullBytes || 0) + (t.coverBytes || 0);
+const current = () => S.tracks.find((t) => t.id === S.currentId);
+const sorted = () => [...S.tracks].sort((a, b) => b.addedAt - a.addedAt);
+// Two kinds of PC work: saving the clip (automatic on share) and making the full song (only when asked).
+const isMaking = (t) => ACTIVE.has(t.status) && t.want === "full";
+const isSaving = (t) => ACTIVE.has(t.status) && t.want !== "full";
+
+let toastTimer;
+function toast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2800);
+}
+
+async function patch(t, changes) {
+  Object.assign(t, changes);
+  await DB.putTrack(t);
+}
+
+async function blobUrl(t, kind) {
+  const key = `${t.id}:${kind}`;
+  if (S.urls.has(key)) return S.urls.get(key);
+  const blob = await DB.getBlob(key);
+  if (!blob) return null;
+  const u = URL.createObjectURL(blob);
+  S.urls.set(key, u);
+  return u;
+}
+
+function dropUrl(t, kind) {
+  const key = `${t.id}:${kind}`;
+  if (S.urls.has(key)) URL.revokeObjectURL(S.urls.get(key));
+  S.urls.delete(key);
+}
+
+/** Only TikTok links may come in through the address bar. */
+function tiktokUrl(text, cdn = false) {
+  try {
+    const u = new URL(text);
+    const ok = cdn
+      ? /(^|\.)(tiktok\.com|tiktokcdn\.com|tiktokcdn-[a-z]+\.com|ibytedtos\.com)$/.test(u.hostname)
+      : /(^|\.)tiktok\.com$/.test(u.hostname);
+    return u.protocol === "https:" && ok ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- cover art
+
+function artEl(t, cls) {
+  const [a1, a2] = t.aura || auraFromId(t.id);
+  const el = h("span", { class: `art ${cls}`, style: `--a1:${a1};--a2:${a2}`, "aria-hidden": "true" });
+  if (t.hasCover) {
+    blobUrl(t, "cover").then((u) => u && el.replaceChildren(h("img", { src: u, alt: "", width: 480, height: 480, decoding: "async" })));
+  } else {
+    el.append(h("span", { class: "art-glyph" }, icon("note")));
+  }
+  return el;
+}
+
+function applyAura(t) {
+  const [a, b] = t?.aura || (t ? auraFromId(t.id) : ["#6c63ff", "#2b2f7a"]);
+  document.documentElement.style.setProperty("--aura", a);
+  document.documentElement.style.setProperty("--aura2", b);
+}
+
+// ---------------------------------------------------------------- status words
+
+function badge(t) {
+  if (t.status === "failed") return ["err", t.want === "full" ? "Couldn't make" : "Couldn't save"];
+  if (ACTIVE.has(t.status) && t.status === "waiting" && S.pc !== "on") return ["wait", "Waiting for PC"];
+  if (isMaking(t)) return ["made", "Making"];
+  if (isSaving(t)) return ["wait", "Saving"];
+  if (t.hasFull) return t.kind === "recreated" ? ["made", "Recreated"] : ["full", "Full song"];
+  return ["", "Clip"];
+}
+
+/** Label for the Find full song button, or null when there's nothing to find. */
+function findLabel(t) {
+  if (t.hasFull || isMaking(t)) return null;
+  if (t.fullCleared && t.youtubeId) return "Get full song again";
+  if (t.status === "failed" && t.want === "full") return "Try again";
+  if (t.note) return "Search again";
+  return "Find full song";
+}
+
+function stepOf(t) {
+  if (t.status === "done") return 4;
+  if (t.status === "saving") return 4;
+  return t.step || 0;
+}
+
+function makingLine(t, labels) {
+  const step = stepOf(t);
+  return h("div", { class: `making-line${labels ? " labels" : ""}`, style: `--p:${step / 4}`, "aria-hidden": "true" },
+    STATIONS.map((name, i) => h("span", { class: `station ${i < step ? "done" : i === step ? "now" : ""}` }, h("i"), h("span", {}, name))));
+}
+
+function stepText(t) {
+  if (t.status === "waiting") return S.pc === "on" ? "Sending to your PC…" : "Will start when your PC is on";
+  if (t.status === "saving") return "Saving to this phone…";
+  if (isSaving(t)) return "Saving the clip…";
+  return t.stepText ? `${t.stepText}…`.replace("Ready…", "Ready") : "Waiting for the PC…";
+}
+
+// ---------------------------------------------------------------- library
+
+function visible() {
+  const q = S.query.trim().toLowerCase();
+  return sorted().filter((t) => {
+    if (S.filter === "full" && !t.hasFull) return false;
+    if (S.filter === "clip" && (t.hasFull || isMaking(t))) return false;
+    if (S.filter === "making" && !isMaking(t)) return false;
+    return !q || `${t.title} ${t.artist}`.toLowerCase().includes(q);
+  });
+}
+
+function renderLibrary() {
+  const list = visible();
+  const playing = !audio.paused;
+  $("tracks").replaceChildren(...list.map((t) => {
+    const [cls, word] = badge(t);
+    const isCur = t.id === S.currentId;
+    const len = t.hasFull && t.fullDuration ? t.fullDuration : t.clipDuration;
+    return h("li", { class: `track${isCur && !playing ? " paused" : ""}`, "aria-current": isCur ? "true" : null },
+      artEl(t, "art-row"),
+      h("span", { class: "track-text" },
+        h("span", { class: "track-title" }, t.title),
+        h("span", { class: "track-sub" },
+          isCur ? h("span", { class: "eq", "aria-hidden": "true" }, h("i"), h("i"), h("i")) : null,
+          h("span", { class: `badge ${cls}` }, word),
+          h("span", {}, [t.artist, len ? fmt(len) : ""].filter(Boolean).join(" · ")))),
+      h("button", { class: "track-open", type: "button", "aria-label": `Play ${t.title}`, onclick: () => playTrack(t.id, { open: true }) }),
+      h("button", { class: "icon-btn", type: "button", "aria-label": `Options for ${t.title}`, onclick: () => trackMenu(t) }, icon("more")));
+  }));
+
+  const making = S.filter === "all" || S.filter === "making" ? sorted().filter(isMaking) : [];
+  $("making").hidden = !making.length;
+  $("making").replaceChildren(...making.map((t) =>
+    h("div", { class: "make-card" }, artEl(t, "art-sm"),
+      h("div", {},
+        h("div", { class: "make-title" }, t.title),
+        h("div", { class: "make-step" }, stepText(t)),
+        makingLine(t, false)))));
+
+  $("empty").hidden = S.tracks.length > 0;
+  $("noResults").hidden = !(S.tracks.length && !list.length);
+  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.filter === S.filter)));
+}
+
+function renderPc() {
+  const pill = $("pcPill");
+  pill.dataset.state = S.pc;
+  $("pcText").textContent = { unset: "Set up PC", on: "PC on", off: "PC offline" }[S.pc];
+}
+
+// ---------------------------------------------------------------- player
+
+let positionTimer = 0;
+function syncPosition() {
+  const d = audio.duration;
+  const ok = Number.isFinite(d) && d > 0;
+  const seek = $("seek");
+  if (!seek.matches(":active") && !$("scrub").classList.contains("dragging")) seek.value = audio.currentTime;
+  seek.max = ok ? d : 0;
+  const shown = $("scrub").classList.contains("dragging") ? +seek.value : audio.currentTime;
+  seek.style.setProperty("--p", ok ? `${(shown / d) * 100}%` : "0%");
+  $("cur").textContent = fmt(shown);
+  $("dur").textContent = fmt(d);
+  $("miniBar").style.width = ok ? `${(audio.currentTime / d) * 100}%` : "0%";
+  const now = Date.now();
+  if (ms && ok && now - positionTimer > 900) {
+    positionTimer = now;
+    // Telling iOS the length and position is what makes the lock-screen slider draggable.
+    try { ms.setPositionState({ duration: d, position: Math.min(audio.currentTime, d), playbackRate: audio.playbackRate || 1 }); } catch {}
+  }
+}
+
+function jump(t) {
+  if (!Number.isFinite(audio.duration)) return;
+  audio.currentTime = Math.max(0, Math.min(audio.duration - 0.05, t));
+  positionTimer = 0;
+  syncPosition();
+}
+
+async function sourceFor(t, ver) {
+  if (ver === "full" && t.hasFull) return { url: await blobUrl(t, "full"), ver: "full" };
+  if (t.hasClip) return { url: await blobUrl(t, "clip"), ver: "clip" };
+  if (t.streamUrl && Date.now() < (t.streamExpires || 0)) return { url: t.streamUrl, ver: "clip" };
+  return null;
+}
+
+async function artworkFor(t) {
+  if (!t.hasCover) return [];
+  const blob = await DB.getBlob(`${t.id}:cover`);
+  if (!blob) return [];
+  const data = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
+  return [{ src: data, sizes: "480x480", type: blob.type || "image/jpeg" }];
+}
+
+async function playTrack(id, { ver, at = 0, autoplay = true, open = false } = {}) {
+  const t = S.tracks.find((x) => x.id === id);
+  if (!t) return;
+  const want = ver || (t.hasFull && t.prefer !== "clip" ? "full" : "clip");
+  const src = await sourceFor(t, want);
+  if (!src) {
+    toast(S.pc === "on" ? "Still saving this one. Try again in a moment." : "This clip's link expired. Turn your PC on to save it.");
+    return;
+  }
+  const prev = current();
+  if (prev && prev.id !== id) { dropUrl(prev, "clip"); dropUrl(prev, "full"); }
+  S.currentId = id;
+  S.ver = src.ver;
+  DB.setKV("current", id);
+  audio.src = src.url;
+  audio.loop = S.settings.repeat === "one";
+  if (at > 0) audio.addEventListener("loadedmetadata", () => jump(at), { once: true });
+  applyAura(t);
+  if (autoplay) audio.play().catch(() => toast("Tap play to start"));
+  if (open) openNowPlaying();
+  patch(t, { lastPlayed: Date.now(), plays: (t.plays || 0) + 1 });
+  if (ms) {
+    ms.metadata = new MediaMetadata({ title: t.title, artist: t.artist || "", album: t.label || "Musify", artwork: await artworkFor(t) });
+  }
+  renderAll();
+}
+
+function togglePlay() {
+  if (!S.currentId) {
+    const first = sorted()[0];
+    if (first) playTrack(first.id);
+    return;
+  }
+  if (!audio.src) return playTrack(S.currentId);
+  audio.paused ? audio.play().catch(() => {}) : audio.pause();
+}
+
+function step(dir) {
+  const list = sorted().filter((t) => t.hasClip || t.hasFull || (t.streamUrl && Date.now() < t.streamExpires));
+  if (!list.length) return;
+  const i = list.findIndex((t) => t.id === S.currentId);
+  const next = list[(i + dir + list.length) % list.length];
+  playTrack(next.id);
+}
+
+/** Switch clip <-> full and land on the same moment of the song. */
+function switchVersion(ver) {
+  const t = current();
+  if (!t || ver === S.ver) return;
+  const off = t.clipOffset;
+  let at = 0;
+  if (off != null) at = ver === "full" ? off + audio.currentTime : Math.max(0, audio.currentTime - off);
+  if (ver === "clip" && t.clipDuration && at > t.clipDuration) at = 0;
+  patch(t, { prefer: ver });
+  playTrack(t.id, { ver, at, autoplay: !audio.paused });
+}
+
+function renderPlayState() {
+  const playing = !audio.paused;
+  for (const id of ["play", "miniPlay"]) {
+    const b = $(id);
+    b.setAttribute("aria-label", playing ? "Pause" : "Play");
+    b.replaceChildren(icon(playing ? "pause" : "play"));
+  }
+  $("np").classList.toggle("playing", playing);
+  document.querySelectorAll(".track[aria-current]").forEach((el) => el.classList.toggle("paused", !playing));
+  if (ms) ms.playbackState = playing ? "playing" : "paused";
+}
+
+function renderMini() {
+  const t = current();
+  $("mini").hidden = !t;
+  if (!t) return;
+  $("miniArt").replaceWith(Object.assign(artEl(t, "art-sm"), { id: "miniArt" }));
+  $("miniTitle").textContent = t.title;
+  $("miniSub").textContent = [t.artist, S.ver === "full" ? "Full song" : "TikTok clip"].filter(Boolean).join(" · ");
+}
+
+// ---------------------------------------------------------------- now playing
+
+function fact(label, value) {
+  return value ? [h("dt", {}, label), h("dd", {}, value)] : [];
+}
+
+function renderNowPlaying() {
+  const t = current();
+  if (!t) return;
+  $("npArt").replaceWith(Object.assign(artEl(t, "art-xl"), { id: "npArt" }));
+  $("npTitle").textContent = t.title;
+  $("npArtist").textContent = t.artist || "";
+  // full song present: version switch; being made: the line of stations; otherwise: Find full song
+  const vers = $("versions");
+  vers.hidden = !t.hasFull;
+  vers.querySelectorAll("button").forEach((b) => {
+    const isFull = b.dataset.ver === "full";
+    b.disabled = isFull ? !t.hasFull : !(t.hasClip || t.streamUrl);
+    b.setAttribute("aria-checked", String(b.dataset.ver === S.ver));
+  });
+  const label = findLabel(t);
+  $("findWrap").hidden = !label;
+  if (label) $("findText").textContent = label;
+  $("findProgress").hidden = !isMaking(t);
+  if (isMaking(t)) {
+    $("npMaking").replaceWith(Object.assign(makingLine(t, true), { id: "npMaking" }));
+    $("findStep").textContent = stepText(t);
+  }
+  $("editLine").textContent = S.ver === "full" ? t.label || "Full song" : "The original TikTok sound";
+
+  const rep = S.settings.repeat === "one";
+  $("repeat").setAttribute("aria-pressed", String(rep));
+  $("repeatText").textContent = rep ? "Repeat this song" : "Play through library";
+
+  const speed = t.speed && Math.abs(t.speed - 1) >= 0.01
+    ? `${t.speed.toFixed(2)}× (${Math.round(Math.abs(1 - t.speed) * 100)}% ${t.speed < 1 ? "slower" : "faster"})` : null;
+  const semis = t.pitch && Math.abs(t.pitch - 1) >= 0.01 ? 12 * Math.log2(t.pitch) : null;
+  const reverb = t.reverb > 0 ? (t.reverb < 0.25 ? "Light" : t.reverb < 0.45 ? "Medium" : "Heavy") : t.kind === "recreated" ? "None" : null;
+  const lengths = [t.clipDuration && `Clip ${fmt(t.clipDuration)}`, t.hasFull && t.fullDuration && `Full ${fmt(t.fullDuration)}`].filter(Boolean).join(" · ");
+  $("facts").replaceChildren(
+    ...fact("Status", isSaving(t) ? stepText(t) : t.status === "failed" ? (t.want === "full" ? "Couldn't make the full song" : "Couldn't save the clip") : null),
+    ...fact("Version", t.label),
+    ...fact("Speed", speed),
+    ...fact("Pitch", semis != null ? `${semis > 0 ? "+" : "−"}${Math.abs(semis).toFixed(1)} semitones` : null),
+    ...fact("Reverb", reverb),
+    ...fact("Clip starts at", t.clipOffset != null && t.hasFull ? fmt(t.clipOffset) : null),
+    ...fact("Full song from", t.youtubeTitle ? `YouTube · ${t.youtubeTitle}` : null),
+    ...fact("Length", lengths),
+    ...fact("On this phone", bytesOf(t) ? mb(bytesOf(t)) : null),
+    ...fact("Added", new Date(t.addedAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })));
+
+  const note = t.status === "failed" ? t.error : t.fullCleared ? "The full song was removed to save space. Your PC can make it again." : t.note;
+  $("linerNote").hidden = !note;
+  $("linerNote").textContent = note || "";
+
+  const acts = [];
+  if (t.appleMusicUrl) acts.push(h("a", { class: "btn ghost", href: t.appleMusicUrl, target: "_blank", rel: "noopener" }, icon("link"), "Open in Apple Music"));
+  $("linerActions").replaceChildren(...acts);
+}
+
+let lastFocus;
+function openNowPlaying() {
+  if (!current()) return;
+  const np = $("np");
+  if (!np.hidden) return;
+  lastFocus = document.activeElement;
+  np.classList.remove("closing");
+  np.hidden = false;
+  np.querySelector(".np-scroll").scrollTop = 0;
+  renderNowPlaying();
+  $("npClose").focus({ preventScroll: true });
+}
+
+function closeNowPlaying() {
+  const np = $("np");
+  if (np.hidden) return;
+  np.classList.add("closing");
+  setTimeout(() => { np.hidden = true; np.classList.remove("closing"); lastFocus?.focus?.({ preventScroll: true }); }, 280);
+}
+
+// swipe down from the top of now playing to close it
+(() => {
+  const scroller = document.querySelector(".np-scroll");
+  let y0 = null;
+  scroller.addEventListener("touchstart", (e) => { y0 = scroller.scrollTop <= 0 ? e.touches[0].clientY : null; }, { passive: true });
+  scroller.addEventListener("touchmove", (e) => {
+    if (y0 == null) return;
+    const dy = e.touches[0].clientY - y0;
+    $("np").style.transform = dy > 0 ? `translateY(${dy * 0.6}px)` : "";
+  }, { passive: true });
+  scroller.addEventListener("touchend", (e) => {
+    if (y0 == null) return;
+    const dy = e.changedTouches[0].clientY - y0;
+    $("np").style.transform = "";
+    y0 = null;
+    if (dy > 120) closeNowPlaying();
+  });
+})();
+
+// ---------------------------------------------------------------- sheets
+
+function openSheet(id) {
+  lastFocus = document.activeElement;
+  $(id).hidden = false;
+}
+
+function closeSheet(id) {
+  $(id).hidden = true;
+  lastFocus?.focus?.({ preventScroll: true });
+}
+
+function showActions(title, items) {
+  $("actionsTitle").textContent = title;
+  $("actionsList").replaceChildren(...items.map((it) =>
+    h("button", { class: `action${it.danger ? " danger" : ""}`, type: "button", onclick: () => { closeSheet("actions"); it.run(); } },
+      icon(it.icon), it.label)));
+  openSheet("actions");
+  $("actionsList").querySelector("button")?.focus({ preventScroll: true });
+}
+
+function trackMenu(t) {
+  const isCur = t.id === S.currentId;
+  const items = [];
+  items.push(isCur && !audio.paused
+    ? { label: "Pause", icon: "pause", run: () => audio.pause() }
+    : { label: "Play", icon: "play", run: () => playTrack(t.id) });
+  if (t.hasFull && (t.hasClip || t.streamUrl)) {
+    const other = isCur && S.ver === "full" ? "clip" : "full";
+    items.push({ label: other === "full" ? "Play full song" : "Play TikTok clip", icon: "note",
+      run: () => (isCur ? switchVersion(other) : (patch(t, { prefer: other }), playTrack(t.id, { ver: other }))) });
+  }
+  items.push({ label: "About this version", icon: "more", run: () => (isCur ? openNowPlaying() : playTrack(t.id, { open: true, autoplay: false })) });
+  if (findLabel(t)) items.push({ label: findLabel(t), icon: "search", run: () => findFull(t) });
+  if (t.hasFull) items.push({ label: "Remove full song from phone", icon: "trash", run: () => removeFull(t) });
+  items.push({ label: "Open on TikTok", icon: "link", run: () => window.open(t.tiktokUrl, "_blank", "noopener") });
+  items.push({ label: "Delete from Musify", icon: "trash", danger: true, run: () => confirmDelete(t) });
+  showActions(t.title, items);
+}
+
+function confirmDelete(t) {
+  showActions(`Delete “${t.title}”? This removes it from this phone and from your PC's list.`, [
+    { label: "Delete song", icon: "trash", danger: true, run: () => deleteSong(t) },
+  ]);
+}
+
+async function deleteSong(t) {
+  if (t.id === S.currentId) {
+    audio.pause();
+    audio.removeAttribute("src");
+    S.currentId = null;
+    DB.setKV("current", null);
+    closeNowPlaying();
+  }
+  dropUrl(t, "clip"); dropUrl(t, "full"); dropUrl(t, "cover");
+  S.tracks = S.tracks.filter((x) => x !== t);
+  await DB.deleteTrack(t.id);
+  const pending = await DB.getKV("forget", []);
+  await DB.setKV("forget", [...pending, t.id]);
+  toast("Deleted");
+  renderAll();
+  sync();
+}
+
+async function removeFull(t) {
+  if (t.id === S.currentId && S.ver === "full") await switchVersion("clip");
+  dropUrl(t, "full");
+  await DB.deleteBlob(`${t.id}:full`);
+  await patch(t, { hasFull: false, fullBytes: 0, fullCleared: true });
+  toast("Full song removed. The clip stays.");
+  renderAll();
+}
+
+/** The only way a full song gets made: the user asked for it. */
+async function findFull(t) {
+  await patch(t, { status: "waiting", want: "full", rebuild: !!(t.fullCleared && t.youtubeId), step: 0, error: "" });
+  toast(S.pc === "on" ? "Finding the full song…" : "Will start when your PC is on");
+  renderAll();
+  sync();
+}
+
+// ---------------------------------------------------------------- storage limit
+
+async function enforceCap(capBytes = S.settings.capMB * 1e6) {
+  let total = S.tracks.reduce((n, t) => n + bytesOf(t), 0);
+  if (total <= capBytes) return 0;
+  let freed = 0;
+  const victims = S.tracks.filter((t) => t.hasFull && t.id !== S.currentId)
+    .sort((a, b) => (a.lastPlayed || a.addedAt) - (b.lastPlayed || b.addedAt));
+  for (const v of victims) {
+    if (total <= capBytes) break;
+    dropUrl(v, "full");
+    await DB.deleteBlob(`${v.id}:full`);
+    total -= v.fullBytes || 0;
+    freed += v.fullBytes || 0;
+    await patch(v, { hasFull: false, fullBytes: 0, fullCleared: true });
+  }
+  return freed;
+}
+
+async function freeUp() {
+  const twoWeeksAgo = Date.now() - 14 * 864e5;
+  let freed = 0;
+  for (const t of S.tracks.filter((x) => x.hasFull && x.id !== S.currentId && (x.lastPlayed || x.addedAt) < twoWeeksAgo)) {
+    dropUrl(t, "full");
+    await DB.deleteBlob(`${t.id}:full`);
+    freed += t.fullBytes || 0;
+    await patch(t, { hasFull: false, fullBytes: 0, fullCleared: true });
+  }
+  toast(freed ? `Freed ${mb(freed)}` : "Nothing to clear: every full song was played in the last 2 weeks");
+  renderAll();
+}
+
+function renderStorage() {
+  const full = S.tracks.reduce((n, t) => n + (t.fullBytes || 0), 0);
+  const rest = S.tracks.reduce((n, t) => n + (t.clipBytes || 0) + (t.coverBytes || 0), 0);
+  const cap = S.settings.capMB * 1e6;
+  $("mFull").style.width = `${Math.min(100, (full / cap) * 100)}%`;
+  $("mClip").style.width = `${Math.min(100, (rest / cap) * 100)}%`;
+  const songs = S.tracks.filter((t) => t.hasFull).length;
+  $("storageText").textContent = `${mb(full + rest)} of ${mb(cap)} used · ${songs} full song${songs === 1 ? "" : "s"}, ${S.tracks.length} clip${S.tracks.length === 1 ? "" : "s"}`;
+  $("cap").value = String(S.settings.capMB);
+  $("pcUrl").value = S.settings.helperUrl;
+}
+
+// ---------------------------------------------------------------- PC sync
+
+let syncing = false;
+let pollTimer;
+
+function schedule() {
+  clearTimeout(pollTimer);
+  const busy = S.tracks.some((t) => ACTIVE.has(t.status));
+  if (document.visibilityState === "visible") pollTimer = setTimeout(sync, busy && S.pc === "on" ? 3000 : 30000);
+}
+
+async function collect(base, t, job) {
+  const meta = {};
+  for (const k of ["title", "artist", "kind", "label", "speed", "pitch", "reverb", "clipOffset", "clipDuration",
+    "fullDuration", "appleMusicUrl", "youtubeId", "youtubeTitle", "creator"]) if (job[k] !== undefined && job[k] !== null && job[k] !== "") meta[k] = job[k];
+  meta.note = job.note || "";
+  await patch(t, { ...meta, status: "saving", step: 4 });
+  renderAll();
+  for (const kind of ["cover", "clip", "full"]) {
+    if (!job.files?.[kind] || (kind === "clip" && t.hasClip)) continue;
+    const blob = await PC.file(base, t.id, kind);
+    await DB.putBlob(`${t.id}:${kind}`, blob);
+    dropUrl(t, kind);
+    const changes = { [`has${kind[0].toUpperCase()}${kind.slice(1)}`]: true, [`${kind}Bytes`]: blob.size };
+    if (kind === "cover") changes.aura = (await auraFromBlob(blob).catch(() => null)) || auraFromId(t.id);
+    if (kind === "full") changes.fullCleared = false;
+    await patch(t, changes);
+  }
+  await PC.freeFiles(base, t.id).catch(() => {});
+  const askedForFull = t.want === "full";
+  await patch(t, { status: "done", rebuild: false, want: null, streamUrl: t.hasClip ? null : t.streamUrl });
+  if (t.id === S.currentId) {
+    applyAura(t);
+    if (ms) ms.metadata = new MediaMetadata({ title: t.title, artist: t.artist || "", album: t.label || "Musify", artwork: await artworkFor(t) });
+  }
+  await enforceCap();
+  if (askedForFull) toast(t.hasFull ? `“${t.title}” full song is ready` : "No full song found. The clip stays.");
+}
+
+async function sync() {
+  if (syncing) return;
+  syncing = true;
+  try {
+    const base = S.settings.helperUrl;
+    if (!base) { S.pc = "unset"; return; }
+    S.pc = await PC.health(base).then(() => "on", () => "off");
+    if (S.pc !== "on") return;
+
+    for (const id of await DB.getKV("forget", [])) await PC.forget(base, id).catch(() => {});
+    await DB.setKV("forget", []);
+
+    for (const t of S.tracks.filter((x) => x.status === "waiting")) {
+      await PC.submit(base, t.id, t.tiktokUrl, t.want !== "full" ? "clip" : t.rebuild ? "rebuild" : "full");
+      await patch(t, { status: "queued", stepText: "Waiting for the PC" });
+    }
+    const { jobs } = await PC.jobs(base);
+    const byId = new Map(jobs.map((j) => [j.id, j]));
+    for (const t of S.tracks) {
+      const j = byId.get(t.id);
+      if (!j) {
+        if (t.status === "queued" || t.status === "working") await patch(t, { status: "waiting" }); // PC forgot it: send again
+        continue;
+      }
+      if (j.status === "queued" || j.status === "working") {
+        await patch(t, { status: j.status, step: j.step || 0, stepText: j.stepText, title: j.title || t.title, artist: j.artist || t.artist });
+      } else if (j.status === "failed" && t.status !== "failed" && t.status !== "waiting") {
+        await patch(t, { status: "failed", error: j.error });
+      } else if (j.status === "done" && j.files && Object.keys(j.files).length) {
+        await collect(base, t, j);
+      } else if (j.status === "done" && ACTIVE.has(t.status) && t.status !== "waiting") {
+        await patch(t, { status: "done" }); // finished earlier and already saved
+      }
+    }
+  } catch (e) {
+    console.warn("sync:", e);
+    if (e?.name === "QuotaExceededError") toast("This phone is out of space for Musify");
+  } finally {
+    syncing = false;
+    renderAll();
+    schedule();
+  }
+}
+
+async function restoreFromPc() {
+  const base = S.settings.helperUrl;
+  if (!base) return toast("Add your PC's address first");
+  try {
+    const { jobs } = await PC.jobs(base);
+    const have = new Set(S.tracks.map((t) => t.id));
+    const missing = jobs.filter((j) => !have.has(j.id) && j.tiktokUrl);
+    for (const j of missing) {
+      // brings back the clip; full songs come back only when you tap "Get full song again"
+      const t = { id: j.id, tiktokUrl: j.tiktokUrl, addedAt: (j.addedAt || Date.now() / 1000) * 1000, title: j.title || "TikTok sound",
+        artist: j.artist || "", kind: j.kind, label: j.label, speed: j.speed, pitch: j.pitch, reverb: j.reverb,
+        clipOffset: j.clipOffset, youtubeId: j.youtubeId, youtubeTitle: j.youtubeTitle,
+        fullCleared: !!j.youtubeId, status: "waiting", want: "clip", step: 0 };
+      S.tracks.push(t);
+      await DB.putTrack(t);
+    }
+    toast(missing.length ? `Restoring ${missing.length} song${missing.length === 1 ? "" : "s"}` : "Everything on your PC's list is already here");
+    renderAll();
+    sync();
+  } catch {
+    toast("Couldn't reach your PC");
+  }
+}
+
+// ---------------------------------------------------------------- arriving from the Shortcut
+
+async function handleLink() {
+  if (!location.hash) return;
+  const p = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, "", location.pathname + location.search);
+  const pc = p.get("pc") && PC.cleanAddress(p.get("pc"));
+  if (pc) {
+    S.settings.helperUrl = pc;
+    await DB.setKV("settings", S.settings);
+    toast("Your PC is paired");
+  }
+  const link = p.get("add") && tiktokUrl(p.get("add"));
+  if (!link) return;
+  const stream = p.get("a") && tiktokUrl(p.get("a"), true);
+  let t = S.tracks.find((x) => x.tiktokUrl === link);
+  if (t) {
+    if (stream) await patch(t, { streamUrl: stream, streamExpires: Date.now() + 20 * 3600e3 });
+  } else {
+    t = {
+      id: crypto.randomUUID(), tiktokUrl: link, addedAt: Date.now(), title: "New TikTok sound", artist: "",
+      status: "waiting", want: "clip", step: 0, streamUrl: stream, streamExpires: Date.now() + 20 * 3600e3,
+    };
+    S.tracks.push(t);
+    await DB.putTrack(t);
+    navigator.storage?.persist?.();
+    toast("Added to Musify");
+  }
+  await playTrack(t.id, { open: true });
+}
+
+// ---------------------------------------------------------------- wiring
+
+function renderAll() {
+  renderLibrary();
+  renderPc();
+  renderMini();
+  renderPlayState();
+  if (!$("np").hidden) renderNowPlaying();
+  if (!$("settings").hidden) renderStorage();
+}
+
+function wire() {
+  $("search").addEventListener("input", (e) => { S.query = e.target.value; renderLibrary(); });
+  document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => { S.filter = c.dataset.filter; renderLibrary(); }));
+  $("pcPill").addEventListener("click", () => { renderStorage(); openSheet("settings"); });
+  $("openSettings").addEventListener("click", () => { renderStorage(); openSheet("settings"); });
+  $("closeSettings").addEventListener("click", () => closeSheet("settings"));
+  $("settings").addEventListener("click", (e) => e.target.id === "settings" && closeSheet("settings"));
+  $("actions").addEventListener("click", (e) => e.target.id === "actions" && closeSheet("actions"));
+  $("actionsCancel").addEventListener("click", () => closeSheet("actions"));
+
+  $("savePc").addEventListener("click", async () => {
+    const addr = PC.cleanAddress($("pcUrl").value);
+    if (!addr) { $("pcResult").textContent = "That doesn't look like an https:// address."; return; }
+    S.settings.helperUrl = addr;
+    await DB.setKV("settings", S.settings);
+    $("pcResult").textContent = "Testing…";
+    const ok = await PC.health(addr).then(() => true, () => false);
+    $("pcResult").textContent = ok ? "Connected to your PC" : "Can't reach it. Is the PC on, and Tailscale on here?";
+    sync();
+  });
+  $("cap").addEventListener("change", async (e) => {
+    S.settings.capMB = +e.target.value;
+    await DB.setKV("settings", S.settings);
+    const freed = await enforceCap();
+    if (freed) toast(`Freed ${mb(freed)} to fit the new limit`);
+    renderAll();
+  });
+  $("freeUp").addEventListener("click", freeUp);
+  $("restore").addEventListener("click", restoreFromPc);
+
+  $("findFull").addEventListener("click", () => current() && findFull(current()));
+  $("miniOpen").addEventListener("click", openNowPlaying);
+  $("miniPlay").addEventListener("click", togglePlay);
+  $("npClose").addEventListener("click", closeNowPlaying);
+  $("npMore").addEventListener("click", () => current() && trackMenu(current()));
+  $("play").addEventListener("click", togglePlay);
+  $("back10").addEventListener("click", () => jump(audio.currentTime - 10));
+  $("fwd10").addEventListener("click", () => jump(audio.currentTime + 10));
+  $("prev").addEventListener("click", () => (audio.currentTime > 3 ? jump(0) : step(-1)));
+  $("next").addEventListener("click", () => step(1));
+  $("versions").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b && !b.disabled) switchVersion(b.dataset.ver); });
+  $("repeat").addEventListener("click", async () => {
+    S.settings.repeat = S.settings.repeat === "one" ? "all" : "one";
+    audio.loop = S.settings.repeat === "one";
+    await DB.setKV("settings", S.settings);
+    renderNowPlaying();
+  });
+
+  const seek = $("seek");
+  seek.addEventListener("input", () => { $("scrub").classList.add("dragging"); syncPosition(); });
+  seek.addEventListener("change", () => { $("scrub").classList.remove("dragging"); jump(+seek.value); });
+
+  audio.addEventListener("timeupdate", syncPosition);
+  audio.addEventListener("loadedmetadata", syncPosition);
+  audio.addEventListener("seeked", () => { positionTimer = 0; syncPosition(); });
+  audio.addEventListener("play", renderPlayState);
+  audio.addEventListener("pause", renderPlayState);
+  audio.addEventListener("ended", () => S.settings.repeat === "all" && step(1));
+  audio.addEventListener("error", () => {
+    const t = current();
+    if (t && !t.hasClip && t.streamUrl) toast("This clip's link expired. Turn your PC on to save it.");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("actions").hidden) closeSheet("actions");
+    else if (!$("settings").hidden) closeSheet("settings");
+    else closeNowPlaying();
+  });
+  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  window.addEventListener("hashchange", handleLink);
+
+  if (ms) {
+    // Seek handlers (and no next/previous-track ones) make iOS show ±10 s buttons on the lock screen.
+    const handlers = {
+      play: () => audio.play(),
+      pause: () => audio.pause(),
+      seekbackward: (e) => jump(audio.currentTime - (e.seekOffset || 10)),
+      seekforward: (e) => jump(audio.currentTime + (e.seekOffset || 10)),
+      seekto: (e) => jump(e.seekTime),
+    };
+    for (const [k, f] of Object.entries(handlers)) try { ms.setActionHandler(k, f); } catch {}
+  }
+}
+
+async function start() {
+  wire();
+  S.settings = { ...DEFAULTS, ...(await DB.getKV("settings", {})) };
+  S.tracks = await DB.allTracks();
+  const last = await DB.getKV("current", null);
+  if (last && S.tracks.some((t) => t.id === last)) {
+    S.currentId = last;
+    const t = current();
+    S.ver = t.hasFull && t.prefer !== "clip" ? "full" : "clip";
+    applyAura(t);
+    const src = await sourceFor(t, S.ver);
+    if (src) { audio.src = src.url; audio.loop = S.settings.repeat === "one"; }
+  }
+  renderAll();
+  await handleLink();
+  sync();
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+
+start();

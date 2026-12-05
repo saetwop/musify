@@ -1,0 +1,698 @@
+"""Musify helper: turns a TikTok link into a full-length song for the Musify app.
+
+Runs on the PC. The phone reaches it through `tailscale serve` (HTTPS, only your own devices).
+Finished files wait here until the phone has saved them, then the phone deletes them.
+Only a small recipe list (data/library.json) stays on the PC so cleared songs can be rebuilt.
+
+    python musify_helper.py            start the helper
+    python musify_helper.py --selftest run the offline self-checks
+"""
+import asyncio
+import json
+import logging
+import math
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+
+VERSION = "1.0.0"
+HERE = Path(__file__).resolve().parent
+DATA = HERE / "data"
+JOBS = DATA / "jobs"
+LIB_FILE = DATA / "library.json"
+PORT = int(os.environ.get("MUSIFY_PORT", "8787"))
+APP_URL = "https://saetwop.github.io/musify/"
+ORIGINS = {"https://saetwop.github.io", "http://localhost:8765", "http://127.0.0.1:8765"}
+UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 "
+      "(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1")
+FFMPEG = shutil.which("ffmpeg") or r"C:\ffmpeg\ffmpeg-master-latest-win64-gpl\bin\ffmpeg.exe"
+SR = 44100          # render rate
+ASR = 11025         # analysis rate
+STEPS = ["Getting TikTok audio", "Identifying the song", "Finding the full song", "Matching the edit", "Ready"]
+# Shazam only recognises audio within a few % of the real speed, so the clip is retried at these
+# rates (slowed edits are far more common, so speeding up is tried first). Steps of 0.06 leave no gap.
+RATES = [1.0, 1.06, 1.12, 1.18, 1.24, 0.94, 1.30, 0.88, 1.36, 0.82, 1.42, 0.76]
+WETS = [0.0, 0.15, 0.3, 0.5, 0.75]
+VERSION_WORDS = ("slowed", "sped up", "speed up", "reverb", "nightcore", "remix", "live", "cover",
+                 "8d", "bass boosted", "hour", "loop", "instrumental", "karaoke", "lyrics video")
+ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+# shazamio leaves its HTTP sessions for the garbage collector; hide that harmless noise
+for name in ("asyncio", "aiohttp_retry", "aiohttp"):
+    logging.getLogger(name).setLevel(logging.CRITICAL)
+
+
+class Fail(Exception):
+    """A job error with a message that is shown to the user as is."""
+
+
+# ---------------------------------------------------------------- small utilities
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def http_get(url, ua=UA, timeout=25):
+    req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def run(cmd, data=None, timeout=600):
+    """Run a command and return stdout bytes; raises with stderr's tail on failure."""
+    p = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
+    if p.returncode != 0:
+        err = p.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise RuntimeError(" | ".join(err) or f"{Path(cmd[0]).name} failed")
+    return p.stdout
+
+
+def norm(s):
+    s = re.sub(r"[\(\[].*?[\)\]]", " ", (s or "").lower())
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def clean_text(s):
+    s = "".join(ch for ch in (s or "") if ch.isprintable() and not 0xFFF0 <= ord(ch) <= 0xFFFF)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def title_from_tiktok(info):
+    """Best human title for a TikTok-only sound."""
+    music_title = clean_text(info.get("musicTitle"))
+    if music_title and not music_title.lower().startswith("original sound"):
+        return music_title
+    desc = clean_text(re.sub(r"[#@]\S+", " ", info.get("desc") or ""))
+    if desc:
+        return desc[:60]
+    words = info.get("suggested") or []
+    return words[0].title() if words else "TikTok sound"
+
+
+def version_tag(title):
+    """'[Slowed]' or '(Sped Up)' style tags in a release title."""
+    tags = re.findall(r"[\(\[]([^\)\]]+)[\)\]]", title or "")
+    return " · ".join(t.strip() for t in tags if any(w in t.lower() for w in VERSION_WORDS))
+
+
+def edit_from_skew(rate, timeskew, freqskew):
+    """Speed S and pitch P of the clip relative to the matched track.
+    Shazam reports the query as reference*(1+skew); the query was the clip played `rate` times faster."""
+    return (1 + (timeskew or 0)) / rate, (1 + (freqskew or 0)) / rate
+
+
+def speed_filter(S, P):
+    """ffmpeg filter that turns the original into the edit: pitch by resampling, tempo fixed by atempo."""
+    f = f"aresample={SR},asetrate={SR * P:.3f},aresample={SR}"
+    if abs(S / P - 1) > 0.004:
+        f += f",atempo={S / P:.5f}"
+    return f
+
+
+def reverb_label(w):
+    if w <= 0:
+        return ""
+    return "light reverb" if w < 0.25 else "reverb" if w < 0.45 else "heavy reverb"
+
+
+def recreated_label(S, P, wet):
+    parts = ["Recreated"]
+    if abs(S - 1) >= 0.01:
+        parts.append(f"{S:.2f}×")
+        if abs(P - 1) < 0.01:
+            parts.append("pitch kept")
+    elif abs(P - 1) >= 0.01:
+        parts.append(f"pitch {12 * math.log2(P):+.1f}")
+    if reverb_label(wet):
+        parts.append(reverb_label(wet))
+    return " · ".join(parts)
+
+
+# ---------------------------------------------------------------- audio analysis
+
+def load_audio(path, sr=ASR, channels=1, af=None):
+    cmd = [FFMPEG, "-v", "error", "-i", str(path)]
+    if af:
+        cmd += ["-af", af]
+    cmd += ["-ac", str(channels), "-ar", str(sr), "-f", "f32le", "-"]
+    x = np.frombuffer(run(cmd), dtype=np.float32)
+    return x.reshape(-1, channels).T.copy() if channels > 1 else x.copy()
+
+
+def band_features(x, sr=ASR, n_fft=1024, hop=256, bands=32):
+    """Log energy in log-spaced bands per frame: (bands, frames)."""
+    if len(x) < n_fft:
+        x = np.pad(x, (0, n_fft - len(x)))
+    frames = 1 + (len(x) - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(frames)[:, None]
+    spec = np.abs(np.fft.rfft(x[idx] * np.hanning(n_fft), axis=1)) ** 2
+    freqs = np.fft.rfftfreq(n_fft, 1 / sr)
+    edges = np.geomspace(60, sr / 2, bands + 1)
+    out = np.empty((bands, frames), dtype=np.float64)
+    for b in range(bands):
+        m = (freqs >= edges[b]) & (freqs < edges[b + 1])
+        out[b] = spec[:, m].sum(1) if m.any() else 0
+    return np.log1p(out * 1e3)
+
+
+def onset_curve(feat):
+    d = np.maximum(np.diff(feat, axis=1, prepend=feat[:, :1]), 0).sum(0)
+    return d - d.mean()
+
+
+def align(clip, full, sr=ASR, hop=256):
+    """Seconds into `full` where `clip` starts, and a confidence (peak over median)."""
+    a, b = onset_curve(band_features(clip, sr)), onset_curve(band_features(full, sr))
+    if len(b) < len(a):
+        return 0.0, 0.0
+    n = 1 << int(math.ceil(math.log2(len(a) + len(b))))
+    c = np.fft.irfft(np.fft.rfft(b, n) * np.conj(np.fft.rfft(a, n)), n)[: len(b) - len(a) + 1]
+    k = int(np.argmax(c))
+    conf = float(c[k] / (np.median(np.abs(c)) + 1e-9))
+    return k * hop / sr, conf
+
+
+def make_ir(sr, rt60=2.6, predelay=0.025, seconds=3.0, seed=7, channels=2):
+    """Synthetic hall impulse response: darkened, exponentially decaying noise, unit energy."""
+    rng = np.random.default_rng(seed)
+    n = int(sr * seconds)
+    ir = rng.standard_normal((channels, n)) * np.exp(-6.91 * np.arange(n) / sr / rt60)
+    spec = np.fft.rfft(ir, axis=1)
+    f = np.fft.rfftfreq(n, 1 / sr)
+    ir = np.fft.irfft(spec / (1 + (f / 4500) ** 2), n, axis=1)
+    ir = np.concatenate([np.zeros((channels, int(sr * predelay))), ir], axis=1)
+    return ir / np.sqrt((ir ** 2).sum(1, keepdims=True))
+
+
+def convolve(x, h, block=1 << 18):
+    """Overlap-add FFT convolution of 1-D x with 1-D h, trimmed to len(x)."""
+    n = 1 << int(math.ceil(math.log2(block + len(h) - 1)))
+    H = np.fft.rfft(h, n)
+    y = np.zeros(len(x) + n)
+    for i in range(0, len(x), block):
+        seg = x[i:i + block]
+        y[i:i + n] += np.fft.irfft(np.fft.rfft(seg, n) * H, n)
+    return y[: len(x)]
+
+
+def similarity(fa, fb):
+    m = min(fa.shape[1], fb.shape[1])
+    a, b = fa[:, :m], fb[:, :m]
+    a = (a - a.mean(1, keepdims=True)) / (a.std(1, keepdims=True) + 1e-9)
+    b = (b - b.mean(1, keepdims=True)) / (b.std(1, keepdims=True) + 1e-9)
+    return float((a * b).mean())
+
+
+def estimate_reverb(clip, segment, sr=ASR):
+    """Pick the wet level whose rendering of the aligned segment looks most like the clip."""
+    ir = make_ir(sr, channels=1)[0]
+    wet = convolve(segment, ir)
+    target = band_features(clip, sr)
+    scores = [similarity(target, band_features(segment + w * wet, sr)) for w in WETS]
+    best = int(np.argmax(scores))
+    return (WETS[best] if scores[best] - scores[0] > 0.01 else 0.0), scores
+
+
+# ---------------------------------------------------------------- outside services
+
+def find_item(o):
+    if isinstance(o, dict):
+        if isinstance(o.get("music"), dict) and "playUrl" in o["music"]:
+            return o
+        o = o.values()
+    if isinstance(o, (list, type({}.values()))):
+        for v in o:
+            r = find_item(v)
+            if r:
+                return r
+    return None
+
+
+def resolve_tiktok(url):
+    html = http_get(url).decode("utf-8", "replace")
+    m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
+    item = find_item(json.loads(m.group(1))) if m else None
+    if not item or not item["music"].get("playUrl"):
+        raise Fail("TikTok didn't send this sound. The post may be private or removed.")
+    music, video = item["music"], item.get("video") or {}
+    return {
+        "audio": music["playUrl"],
+        "desc": item.get("desc", ""),
+        "musicTitle": music.get("title", ""),
+        "musicAuthor": music.get("authorName", ""),
+        "suggested": item.get("suggestedWords") or [],
+        "creator": (item.get("author") or {}).get("uniqueId", ""),
+        "covers": [video.get("cover"), video.get("originCover"), music.get("coverLarge")],
+    }
+
+
+def shazam(path):
+    from shazamio import Shazam
+
+    async def go():
+        return await Shazam().recognize(str(path))
+    try:
+        return asyncio.run(go()) or {}
+    except Exception as e:  # network hiccups count as "no match"
+        log("shazam error:", e)
+        return {}
+
+
+def identify(clip, work):
+    """Try the clip at several speeds until Shazam recognises it."""
+    for r in RATES:
+        src = clip
+        if r != 1.0:
+            src = work / "probe.wav"
+            run([FFMPEG, "-v", "error", "-y", "-i", str(clip), "-af",
+                 f"aresample={SR},asetrate={SR * r:.3f},aresample={SR}", str(src)])
+        res = shazam(src)
+        track = res.get("track")
+        if track:
+            m = (res.get("matches") or [{}])[0]
+            S, P = edit_from_skew(r, m.get("timeskew"), m.get("frequencyskew"))
+            log(f"  shazam: {track.get('subtitle')} - {track.get('title')} at x{r} -> S={S:.3f} P={P:.3f}")
+            return {"track": track, "S": S, "P": P}
+        time.sleep(0.4)
+    return None
+
+
+def first_url(o, prefix):
+    if isinstance(o, str):
+        return o if o.startswith(prefix) else None
+    for v in (o.values() if isinstance(o, dict) else o if isinstance(o, list) else []):
+        u = first_url(v, prefix)
+        if u:
+            return u
+    return None
+
+
+def itunes_duration(artist, title):
+    try:
+        q = urllib.parse.urlencode({"term": f"{artist} {title}", "entity": "song", "limit": 8})
+        res = json.loads(http_get("https://itunes.apple.com/search?" + q, ua="Musify/1.0"))["results"]
+    except Exception:
+        return None
+    want = norm(title)
+    for r in res:
+        if norm(r.get("trackName")) == want and want:
+            return r.get("trackTimeMillis", 0) / 1000 or None
+    return None
+
+
+def yt_dlp(*args, timeout=600):
+    return run([sys.executable, "-I", "-m", "yt_dlp", "--js-runtimes", "node", "--no-warnings", *args],
+               timeout=timeout)
+
+
+def youtube_candidates(artist, title):
+    data = json.loads(yt_dlp("--flat-playlist", "-J", f"ytsearch10:{artist} - {title}", timeout=120))
+    ref = itunes_duration(artist, title)
+    want_title, want_artist = norm(title), norm(artist).split(" ")[0]
+    own_tags = version_tag(title).lower()
+    scored = []
+    for e in data.get("entries") or []:
+        d, name, chan = e.get("duration"), (e.get("title") or "").lower(), (e.get("channel") or "").lower()
+        if not e.get("id") or not d or not 60 <= d <= 900:
+            continue
+        s = 0.0
+        s += 3 if chan.endswith(" - topic") else 0
+        s += 2 if want_title and want_title in norm(name) else 0
+        s += 1 if want_artist and (want_artist in chan or want_artist in name) else 0
+        s -= sum(4 for w in VERSION_WORDS if w in name and w not in own_tags)
+        if ref:
+            s -= min(abs(d - ref) / 4, 4)
+        scored.append((s, e["id"], e.get("title"), d))
+    scored.sort(reverse=True)
+    return scored[:3]
+
+
+def download_youtube(vid, work):
+    for f in work.glob("src.*"):
+        f.unlink()
+    yt_dlp("-q", "--no-playlist", "-f", "bestaudio", "-o", str(work / "src.%(ext)s"),
+           f"https://www.youtube.com/watch?v={vid}")
+    found = list(work.glob("src.*"))
+    if not found:
+        raise RuntimeError("download produced no file")
+    return found[0]
+
+
+def verify_source(src, track, work, score):
+    """Shazam a slice of the download: it must be the same track at the same speed."""
+    probe = work / "verify.wav"
+    run([FFMPEG, "-v", "error", "-y", "-ss", "60", "-t", "20", "-i", str(src), str(probe)])
+    res = shazam(probe)
+    t, m = res.get("track"), (res.get("matches") or [{}])[0]
+    if not t:
+        return score >= 4  # Shazam missed the slice; trust a strong search hit (official channel, right length)
+    same = t.get("key") == track.get("key") or norm(t.get("title")) == norm(track.get("title"))
+    return same and abs(m.get("frequencyskew") or 0) < 0.02
+
+
+# ---------------------------------------------------------------- the job
+
+lock = threading.RLock()
+work_q = queue.Queue()
+library = {}
+
+
+def save_library():
+    with lock:
+        tmp = LIB_FILE.with_suffix(".tmp")
+        clean = {tid: {k: v for k, v in r.items() if not k.startswith("_")} for tid, r in library.items()}
+        tmp.write_text(json.dumps(clean, indent=1), encoding="utf-8")
+        tmp.replace(LIB_FILE)
+
+
+def update(tid, **kw):
+    with lock:
+        library[tid].update(kw, updatedAt=time.time())
+        save_library()
+
+
+def step(tid, i):
+    update(tid, status="working", step=i, stepText=STEPS[i])
+
+
+def render_full(src, S, P, wet, out, target_rms):
+    """Original -> edit speed/pitch -> reverb mix -> loudness matched to the clip -> AAC."""
+    x = load_audio(src, SR, 2, speed_filter(S, P))
+    if wet > 0:
+        ir = make_ir(SR)
+        x = x + wet * np.stack([convolve(x[c], ir[c]) for c in range(2)])
+    rms = float(np.sqrt((x ** 2).mean())) or 1.0
+    x = (x * (target_rms / rms)).astype(np.float32)
+    run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
+         "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
+         str(out)], data=x.T.tobytes())
+    return x.shape[1] / SR
+
+
+def save_cover(urls, out):
+    """Save the first usable cover. TikTok video covers are often a black first frame, so skip dark ones."""
+    raw = out.with_suffix(".src")
+    cands = [u for u in urls if u]
+    for url in cands:
+        try:
+            raw.write_bytes(http_get(url))
+            gray = np.frombuffer(run([FFMPEG, "-v", "error", "-i", str(raw), "-vf", "scale=16:16",
+                                      "-f", "rawvideo", "-pix_fmt", "gray", "-"]), dtype=np.uint8)
+            if gray.mean() < 20 and url != cands[-1]:
+                continue
+            run([FFMPEG, "-v", "error", "-y", "-i", str(raw), "-vf",
+                 "scale=480:480:force_original_aspect_ratio=increase,crop=480:480", "-q:v", "4", str(out)])
+            break
+        except Exception as e:
+            log("  cover failed:", e)
+    raw.unlink(missing_ok=True)
+
+
+def make_full(tid, work, rec, clip_audio, clip_rms):
+    """Find the source, match the edit, write full.m4a. Returns metadata updates."""
+    track = rec["_track"]
+    S, P = rec["speed"], rec["pitch"]
+    step(tid, 2)
+    vid = rec.get("youtubeId")
+    candidates = [(9, vid, rec.get("youtubeTitle"), 0)] if vid else youtube_candidates(track["subtitle"], track["title"])
+    src = None
+    for score, cid, ctitle, _ in candidates:
+        try:
+            f = download_youtube(cid, work)
+        except Exception as e:
+            log("  youtube download failed:", e)
+            continue
+        if vid or verify_source(f, track, work, score):
+            src, vid, ytitle = f, cid, ctitle
+            break
+        log(f"  rejected {cid} ({ctitle})")
+    if not src:
+        return {"note": "Couldn't find this exact song on YouTube, so only the TikTok clip is saved."}
+
+    step(tid, 3)
+    wet, offset = rec.get("reverb"), rec.get("clipOffset")
+    if wet is None:  # first build: measure reverb and where the clip sits in the song
+        dry = load_audio(src, ASR, 1, speed_filter(S, P))
+        offset, conf = align(clip_audio, dry)
+        log(f"  clip sits at {offset:.1f}s (confidence {conf:.1f})")
+        if conf >= 4:
+            seg = dry[int(offset * ASR): int(offset * ASR) + len(clip_audio)]
+            wet, scores = estimate_reverb(clip_audio, seg)
+            log("  reverb scores", [round(s, 3) for s in scores], "->", wet)
+        else:
+            offset, wet = None, 0.0
+    duration = render_full(src, S, P, wet, work / "full.m4a", clip_rms)
+    src.unlink(missing_ok=True)
+    kind = "recreated" if abs(S - 1) >= 0.01 or abs(P - 1) >= 0.01 or wet > 0 else "release"
+    tag = version_tag(track["title"])
+    label = ("Official release" + (f" · {tag}" if tag else "")) if kind == "release" else recreated_label(S, P, wet)
+    return {"kind": kind, "label": label, "youtubeId": vid, "youtubeTitle": ytitle, "reverb": wet,
+            "clipOffset": offset, "fullDuration": round(duration, 2), "note": ""}
+
+
+def process(tid, mode):
+    """mode: "clip" saves the TikTok sound only (automatic on share); "full" identifies the song and
+    makes the full version (only when the user taps Find full song); "rebuild" remakes a full song from its recipe."""
+    rec = library[tid]
+    work = JOBS / tid
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        step(tid, 0)
+        info = resolve_tiktok(rec["tiktokUrl"])
+        clip = work / "clip.mp3"
+        if not clip.exists():
+            clip.write_bytes(http_get(info["audio"]))
+        clip_audio = load_audio(clip)
+        clip_rms = float(np.sqrt((load_audio(clip, SR, 2) ** 2).mean())) or 0.1
+        meta = {"clipDuration": round(len(clip_audio) / ASR, 2), "creator": info["creator"]}
+        tiktok_names = {"title": title_from_tiktok(info), "artist": clean_text(info["musicAuthor"]) or "@" + info["creator"]}
+
+        if mode == "clip":
+            if not rec.get("shazamKey"):
+                save_cover(info["covers"], work / "cover.jpg")
+            names = {} if rec.get("shazamKey") else tiktok_names
+            update(tid, status="done", step=4, stepText=STEPS[4], kind=rec.get("kind") or "clip",
+                   label=rec.get("label") or "TikTok clip", **(meta | names))
+            return
+        if mode == "rebuild" and rec.get("youtubeId"):
+            rec["_track"] = {"title": rec["title"], "subtitle": rec["artist"]}
+        else:
+            step(tid, 1)
+            hit = identify(clip, work)
+            if not hit:
+                save_cover(info["covers"], work / "cover.jpg")
+                update(tid, status="done", step=4, stepText=STEPS[4], kind="clip", label="TikTok clip",
+                       note="Shazam doesn't know this sound, so it stays a TikTok clip.", **(meta | tiktok_names))
+                return
+            track = hit["track"]
+            images = track.get("images") or {}
+            save_cover([images.get("coverarthq") or images.get("coverart")] + info["covers"], work / "cover.jpg")
+            meta.update(title=track.get("title"), artist=track.get("subtitle"), shazamKey=track.get("key"),
+                        appleMusicUrl=first_url(track, "https://music.apple.com"), speed=round(hit["S"], 4),
+                        pitch=round(hit["P"], 4), kind="clip", label="TikTok clip")
+            update(tid, **meta)
+            rec["_track"] = track
+        rec.setdefault("speed", 1.0)
+        rec.setdefault("pitch", 1.0)
+        extra = make_full(tid, work, rec, clip_audio, clip_rms)
+        rec.pop("_track", None)
+        update(tid, status="done", step=4, stepText=STEPS[4], **(meta | extra))
+    except Fail as e:
+        rec.pop("_track", None)
+        update(tid, status="failed", error=str(e))
+    except Exception as e:
+        rec.pop("_track", None)
+        traceback.print_exc()
+        update(tid, status="failed", error=f"Something went wrong on the PC: {e}")
+    finally:
+        for f in work.glob("*"):
+            if f.name not in ("clip.mp3", "full.m4a", "cover.jpg"):
+                f.unlink(missing_ok=True)
+        log(f"done {tid}: {library[tid].get('status')} {library[tid].get('label', '')}")
+
+
+def worker():
+    while True:
+        tid, mode = work_q.get()
+        log("working on", tid, f"({mode})")
+        process(tid, mode)
+
+
+def files_of(tid):
+    d = JOBS / tid
+    return {k: (d / f).stat().st_size for k, f in (("clip", "clip.mp3"), ("full", "full.m4a"), ("cover", "cover.jpg"))
+            if (d / f).exists()}
+
+
+def public(rec):
+    return {k: v for k, v in rec.items() if not k.startswith("_")} | {"files": files_of(rec["id"])}
+
+
+# ---------------------------------------------------------------- HTTP API
+
+FILES = {"clip": ("clip.mp3", "audio/mpeg"), "full": ("full.m4a", "audio/mp4"), "cover": ("cover.jpg", "image/jpeg")}
+
+
+class Api(BaseHTTPRequestHandler):
+    server_version = "MusifyHelper/" + VERSION
+
+    def log_message(self, *a):
+        pass
+
+    def cors(self):
+        origin = self.headers.get("Origin")
+        if origin in ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+
+    def send(self, code, body=b"", ctype="application/json"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.cors()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def parts(self):
+        return [p for p in urllib.parse.urlparse(self.path).path.split("/") if p]
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.cors()
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        if self.headers.get("Access-Control-Request-Private-Network"):
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.end_headers()
+
+    def do_GET(self):
+        p = self.parts()
+        if p == ["api", "health"]:
+            return self.send(200, {"ok": True, "name": "Musify helper", "version": VERSION})
+        if p == ["api", "jobs"]:
+            with lock:
+                return self.send(200, {"jobs": [public(r) for r in library.values()]})
+        if len(p) == 4 and p[:2] == ["api", "jobs"] and ID_RE.match(p[2]) and p[3] in FILES:
+            name, ctype = FILES[p[3]]
+            f = JOBS / p[2] / name
+            return self.send(200, f.read_bytes(), ctype) if f.exists() else self.send(404, {"error": "not here"})
+        self.send(404, {"error": "unknown route"})
+
+    def do_POST(self):
+        p = self.parts()
+        n = int(self.headers.get("Content-Length") or 0)
+        if p != ["api", "jobs"] or not 0 < n <= 4096:
+            return self.send(404 if p != ["api", "jobs"] else 400, {"error": "bad request"})
+        try:
+            body = json.loads(self.rfile.read(n))
+        except ValueError:
+            return self.send(400, {"error": "bad json"})
+        tid, url, mode = str(body.get("id", "")), str(body.get("tiktokUrl", "")), str(body.get("mode", "clip"))
+        host = urllib.parse.urlparse(url).hostname or ""
+        if not ID_RE.match(tid) or not url.startswith("https://") or not (host == "tiktok.com" or host.endswith(".tiktok.com")):
+            return self.send(400, {"error": "needs an id and a tiktok.com link"})
+        if mode not in ("clip", "full", "rebuild"):
+            return self.send(400, {"error": "mode must be clip, full or rebuild"})
+        with lock:
+            rec = library.get(tid)
+            if rec and rec.get("status") in ("queued", "working"):
+                return self.send(200, public(rec))
+            if not rec:
+                rec = library[tid] = {"id": tid, "tiktokUrl": url, "addedAt": time.time()}
+            rec.update(status="queued", step=0, stepText="Waiting for the PC", error="", mode=mode)
+            save_library()
+            work_q.put((tid, mode))
+            return self.send(202, public(rec))
+
+    def do_DELETE(self):
+        p = self.parts()
+        if len(p) < 3 or p[:2] not in (["api", "jobs"], ["api", "library"]) or not ID_RE.match(p[2]):
+            return self.send(404, {"error": "unknown route"})
+        tid = p[2]
+        if p[1] == "jobs" and p[3:] == ["files"]:  # the phone saved them: free the PC
+            shutil.rmtree(JOBS / tid, ignore_errors=True)
+            return self.send(200, {"ok": True})
+        if p[1] == "library" and len(p) == 3:  # song deleted in the app
+            with lock:
+                library.pop(tid, None)
+                save_library()
+            shutil.rmtree(JOBS / tid, ignore_errors=True)
+            return self.send(200, {"ok": True})
+        self.send(404, {"error": "unknown route"})
+
+
+def tailscale_url():
+    exe = shutil.which("tailscale") or r"C:\Program Files\Tailscale\tailscale.exe"
+    try:
+        st = json.loads(subprocess.run([exe, "status", "--json"], capture_output=True, timeout=5).stdout)
+        name = (st.get("Self") or {}).get("DNSName", "").rstrip(".")
+        return f"https://{name}" if name else None
+    except Exception:
+        return None
+
+
+def main():
+    JOBS.mkdir(parents=True, exist_ok=True)
+    if LIB_FILE.exists():
+        library.update(json.loads(LIB_FILE.read_text(encoding="utf-8")))
+    for tid, rec in library.items():  # finish jobs interrupted by a restart
+        if rec.get("status") in ("queued", "working"):
+            work_q.put((tid, rec.get("mode", "clip")))
+    threading.Thread(target=worker, daemon=True).start()
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Api)
+    log(f"Musify helper {VERSION} listening on http://127.0.0.1:{PORT}")
+    url = tailscale_url()
+    if url:
+        log("Phone address:", url)
+        log("Pair your phone by opening:", APP_URL + "#pc=" + urllib.parse.quote(url, safe=""))
+    else:
+        log("Tailscale isn't signed in yet, so your phone can't reach this PC.")
+    server.serve_forever()
+
+
+# ---------------------------------------------------------------- self-checks
+
+def selftest():
+    assert norm("BABY (feat. CAMO & JEY) [Slowed]") == "baby"
+    assert version_tag("BABY (feat. CAMO & JEY) [Slowed]") == "Slowed"
+    assert title_from_tiktok({"desc": "BABY #camo #fyp", "musicTitle": "original sound"}) == "BABY"
+    # calibrated on a real clip: 1.03x faster read +0.030, and the 1.15x probe matched the original at +0.022
+    S, P = edit_from_skew(1.15, 0.022173405, 0.02223301)
+    assert abs(S - 0.8889) < 0.001 and abs(P - 0.8889) < 0.001
+    assert speed_filter(0.9, 0.9).count("atempo") == 0 and "atempo=0.90000" in speed_filter(0.9, 1.0)
+    assert recreated_label(0.889, 0.889, 0.3) == "Recreated · 0.89× · reverb"
+    rng = np.random.default_rng(1)
+    beats = np.zeros(ASR * 40)
+    for t in rng.uniform(0, 39.5, 120):  # random clicks so the alignment has one right answer
+        i = int(t * ASR)
+        beats[i:i + 400] += rng.standard_normal(400) * np.exp(-np.arange(400) / 80)
+    music = beats + 0.01 * rng.standard_normal(len(beats))
+    clip = music[int(12.5 * ASR): int(27.5 * ASR)]
+    off, conf = align(clip, music)
+    assert abs(off - 12.5) < 0.05 and conf > 4, (off, conf)
+    ir = make_ir(ASR, channels=1)[0]
+    wet_clip = clip + 0.5 * convolve(clip, ir)
+    w, _ = estimate_reverb(wet_clip, clip)
+    assert w in (0.3, 0.5, 0.75), w
+    w0, _ = estimate_reverb(clip, clip)
+    assert w0 == 0.0, w0
+    print("selftest ok")
+
+
+if __name__ == "__main__":
+    selftest() if "--selftest" in sys.argv else main()
