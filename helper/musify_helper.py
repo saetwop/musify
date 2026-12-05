@@ -125,7 +125,8 @@ def edit_from_skew(rate, timeskew, freqskew):
 
 def speed_filter(S, P):
     """ffmpeg filter that turns the original into the edit: pitch by resampling, tempo fixed by atempo."""
-    f = f"aresample={SR},asetrate={SR * P:.3f},aresample={SR}"
+    hq = "resampler=soxr:precision=28"  # ffmpeg's default resampler dulls the highs a little
+    f = f"aresample={SR}:{hq},asetrate={SR * P:.3f},aresample={SR}:{hq}"
     if abs(S / P - 1) > 0.004:
         f += f",atempo={S / P:.5f}"
     return f
@@ -577,7 +578,7 @@ def render_full(src, S, P, wet, out, target_rms):
     rms = float(np.sqrt((x ** 2).mean())) or 1.0
     x = (x * (target_rms / rms)).astype(np.float32)
     run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
-         "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
+         "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "192k",  # 96k AAC was audibly lossy "-movflags", "+faststart",
          str(out)], data=x.T.tobytes())
     return x.shape[1] / SR
 
