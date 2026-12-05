@@ -2,3 +2,4 @@ helper/.venv/
 helper/data/
 __pycache__/
 .impeccable/
+player/
