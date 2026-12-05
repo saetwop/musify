@@ -52,6 +52,8 @@ ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 # Match scores (similarity of the clip to the same moment of a candidate song). Calibrated on real runs:
 # exact BABY release 0.96, exact mashup upload 0.94, rebuilt slowed+reverb edit 0.88; the same beat with a
 # different singer 0.71-0.72, a different mashup 0.48. Songs below REBUILD_MIN are not saved.
+# Since scoring drops the worst quarter: It's You slowed (right, edited ending) 0.77 -> 0.93, Into You mashup
+# upload (right) 0.79 -> 0.91, Into You official release with another singer (wrong) 0.26 -> 0.18.
 EXACT_MIN = 0.90
 REBUILD_MIN = 0.80
 GENERIC_TAGS = {"fyp", "foryou", "foryoupage", "fy", "fypシ", "viral", "trending", "trend", "song", "songs", "music",
@@ -182,12 +184,21 @@ def onset_curve(feat):
 
 def align(clip, full, sr=ASR, hop=256):
     """Seconds into `full` where `clip` starts, and a confidence (peak over median)."""
-    a, b = onset_curve(band_features(clip, sr)), onset_curve(band_features(full, sr))
+    fa, fb = band_features(clip, sr), band_features(full, sr)
+    a, b = onset_curve(fa), onset_curve(fb)
     if len(b) < len(a):
         return 0.0, 0.0
     n = 1 << int(math.ceil(math.log2(len(a) + len(b))))
     c = np.fft.irfft(np.fft.rfft(b, n) * np.conj(np.fft.rfft(a, n)), n)[: len(b) - len(a) + 1]
-    k = int(np.argmax(c))
+    # a chorus repeats with the same beat, so the strongest beat match can be the wrong repeat:
+    # of the best few beat matches (2 s apart), keep the one that sounds most like the clip
+    peaks = []
+    for k in np.argsort(c)[::-1][:4000]:
+        if all(abs(k - p) > 2 * sr / hop for p in peaks):
+            peaks.append(int(k))
+            if len(peaks) == 8:
+                break
+    k = max(peaks, key=lambda k: similarity(fa, fb[:, k:k + fa.shape[1]]))
     conf = float(c[k] / (np.median(np.abs(c)) + 1e-9))
     return k * hop / sr, conf
 
@@ -215,12 +226,21 @@ def convolve(x, h, block=1 << 18):
     return y[: len(x)]
 
 
-def similarity(fa, fb):
-    m = min(fa.shape[1], fb.shape[1])
-    a, b = fa[:, :m], fb[:, :m]
+def correlation(a, b):
     a = (a - a.mean(1, keepdims=True)) / (a.std(1, keepdims=True) + 1e-9)
     b = (b - b.mean(1, keepdims=True)) / (b.std(1, keepdims=True) + 1e-9)
     return float((a * b).mean())
+
+
+def similarity(fa, fb):
+    """Scored in quarters, dropping the worst: an edit that cuts or fades the clip's last seconds
+    shouldn't sink a version that matches everywhere else (a different singer is off in every quarter)."""
+    m = min(fa.shape[1], fb.shape[1])
+    q = m // 4
+    if q < 40:  # under ~1 s a quarter: too short to split
+        return correlation(fa[:, :m], fb[:, :m])
+    parts = sorted(correlation(fa[:, i * q:(i + 1) * q], fb[:, i * q:(i + 1) * q]) for i in range(4))
+    return float(np.mean(parts[1:]))
 
 
 def estimate_reverb(clip, segment, sr=ASR):
