@@ -383,6 +383,7 @@ function renderNowPlaying() {
   $("linerNote").textContent = note || "";
 
   const acts = [];
+  if (t.hasFull) acts.push(h("button", { class: "btn ghost", type: "button", onclick: () => searchAgain(t) }, icon("refresh"), "Wrong version? Search again"));
   if (t.appleMusicUrl) acts.push(h("a", { class: "btn ghost", href: t.appleMusicUrl, target: "_blank", rel: "noopener" }, icon("link"), "Open in Apple Music"));
   $("linerActions").replaceChildren(...acts);
 }

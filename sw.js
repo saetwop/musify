@@ -1,12 +1,15 @@
 // Keeps the Musify app itself available offline. Songs live in IndexedDB, not here.
-const CACHE = "musify-v2";
+const CACHE = "musify-v3";
 const SHELL = [
   "./", "index.html", "css/app.css", "js/app.js", "js/db.js", "js/pc.js", "js/color.js",
   "fonts/PlusJakartaSans-latin.woff2", "icons/icon.svg", "icons/icon-180.png", "manifest.webmanifest",
 ];
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // "reload" skips the browser's HTTP cache (GitHub Pages lets it keep files 10 minutes)
+  e.waitUntil(caches.open(CACHE)
+    .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: "reload" }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (e) => {
@@ -17,19 +20,20 @@ self.addEventListener("activate", (e) => {
   );
 });
 
-// Serve the app from cache at once, refresh the cache in the background (stale-while-revalidate).
+// Network first, so an update shows on the next refresh; the saved copy is only for when you're offline.
 self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET" || new URL(req.url).origin !== self.location.origin) return;
-  e.respondWith(
-    caches.open(CACHE).then(async (cache) => {
-      const key = req.mode === "navigate" ? "./" : req;
-      const hit = await cache.match(key, { ignoreSearch: req.mode === "navigate" });
-      const fresh = fetch(req).then((res) => {
-        if (res.ok) cache.put(key, res.clone());
-        return res;
-      }).catch(() => hit);
-      return hit || fresh;
-    }),
-  );
+  const nav = req.mode === "navigate";
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const key = nav ? "./" : req;
+    try {
+      const res = await fetch(nav ? req.url : req, { cache: "no-cache" });
+      if (res.ok) cache.put(key, res.clone());
+      return res;
+    } catch {
+      return (await cache.match(key, { ignoreSearch: nav })) || Response.error();
+    }
+  })());
 });
