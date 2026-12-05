@@ -434,7 +434,7 @@ function renderNowPlaying() {
     ...fact("Speed", speed),
     ...fact("Pitch", semis != null ? `${semis > 0 ? "+" : "−"}${Math.abs(semis).toFixed(1)} semitones` : null),
     ...fact("Reverb", reverb),
-    ...fact("Clip starts at", t.clipOffset != null && t.hasFull ? fmt(t.clipOffset) : null),
+    ...fact("Clip starts at", t.clipOffset != null && t.hasFull ? fmt(partOf(t)[0]) : null),
     ...fact("Full song from", t.youtubeTitle ? `YouTube · ${t.youtubeTitle}` : null),
     ...fact("Length", lengths),
     ...fact("On this phone", bytesOf(t) ? mb(bytesOf(t)) : null),
@@ -445,6 +445,7 @@ function renderNowPlaying() {
   $("linerNote").textContent = note || "";
 
   const acts = [];
+  if (t.closest && !t.hasFull && !isMaking(t)) acts.push(h("button", { class: "btn ghost", type: "button", onclick: () => makeClosest(t) }, icon("note"), `Make the closest version (${(t.speed || 1).toFixed(2)}×)`));
   if (t.hasFull) acts.push(h("button", { class: "btn ghost", type: "button", onclick: () => searchAgain(t) }, icon("refresh"), "Wrong version? Search again"));
   if (t.appleMusicUrl) acts.push(h("a", { class: "btn ghost", href: t.appleMusicUrl, target: "_blank", rel: "noopener" }, icon("link"), "Open in Apple Music"));
   $("linerActions").replaceChildren(...acts);
@@ -561,9 +562,33 @@ function trackMenu(t) {
   if (findLabel(t)) items.push({ label: findLabel(t), icon: "search", run: () => findFull(t) });
   if (t.hasFull) items.push({ label: "Wrong version? Search again", icon: "refresh", run: () => searchAgain(t) });
   if (t.hasFull) items.push({ label: "Remove full song from phone", icon: "trash", run: () => removeFull(t) });
+  items.push({ label: t.hasFull ? "Replace full song with a file" : "Add full song from a file", icon: "note", run: () => pickFullFile(t) });
   items.push({ label: "Open on TikTok", icon: "link", run: () => window.open(t.tiktokUrl, "_blank", "noopener") });
   items.push({ label: "Delete from Musify", icon: "trash", danger: true, run: () => confirmDelete(t) });
   showActions(t.title, items);
+}
+
+/** A full song you made or got elsewhere (an audio file from the Files app) becomes this song's full version. */
+function pickFullFile(t) {
+  const input = Object.assign(document.createElement("input"), { type: "file", accept: "audio/*,.mp3,.m4a,.wav,.aac" });
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    const probe = new Audio(URL.createObjectURL(file));
+    const duration = await new Promise((r) => { probe.onloadedmetadata = () => r(probe.duration); probe.onerror = () => r(null); });
+    URL.revokeObjectURL(probe.src);
+    if (!duration) return toast("That file isn't audio this phone can play");
+    if (t.id === S.currentId && S.ver === "full") await switchVersion("clip");
+    dropUrl(t, "full");
+    await DB.putBlob(`${t.id}:full`, file);
+    await patch(t, { hasFull: true, fullBytes: file.size, fullDuration: duration, fullCleared: false, kind: "own",
+      label: "Your file", clipOffset: null, partStart: null, partEnd: null, youtubeId: null, youtubeTitle: null,
+      closest: false, note: "", prefer: "full" });
+    await enforceCap();
+    toast(`Full song added to “${t.title}”`);
+    renderAll();
+  };
+  input.click();
 }
 
 function confirmDelete(t) {
@@ -609,8 +634,16 @@ async function removeFull(t, quiet = false) {
 /** Throw away a wrong full song and search from scratch (not a rebuild of the same source). */
 async function searchAgain(t) {
   await removeFull(t, true);
-  await patch(t, { fullCleared: false, youtubeId: null, youtubeTitle: null, note: "" });
+  await patch(t, { fullCleared: false, youtubeId: null, youtubeTitle: null, note: "", closest: false });
   await findFull(t);
+}
+
+/** The search found the song but not an exact match: build the closest version anyway, because you asked. */
+async function makeClosest(t) {
+  await patch(t, { status: "waiting", want: "full", rebuild: true, step: 0, error: "" });
+  toast(S.pc === "on" ? "Making the closest version…" : "Will start when your PC is on");
+  renderAll();
+  sync();
 }
 
 /** The only way a full song gets made: the user asked for it. */
@@ -679,7 +712,7 @@ function schedule() {
 async function collect(base, t, job) {
   const meta = {};
   for (const k of ["title", "artist", "kind", "label", "speed", "pitch", "reverb", "clipOffset", "partStart", "partEnd", "clipDuration",
-    "fullDuration", "appleMusicUrl", "youtubeId", "youtubeTitle", "creator"]) if (job[k] !== undefined && job[k] !== null && job[k] !== "") meta[k] = job[k];
+    "fullDuration", "appleMusicUrl", "youtubeId", "youtubeTitle", "creator", "closest"]) if (job[k] !== undefined && job[k] !== null && job[k] !== "") meta[k] = job[k];
   meta.note = job.note || "";
   await patch(t, { ...meta, status: "saving", step: 4 });
   renderAll();
