@@ -444,8 +444,6 @@ let lastFocus;
 const canMorph = () => typeof document.startViewTransition === "function" && motionOk();
 
 function morph(update, from, toId) {
-  const np = $("np");
-  np.classList.add("morphing");
   if (from) from.style.viewTransitionName = "np-cover";
   const vt = document.startViewTransition(async () => {
     if (from) from.style.viewTransitionName = "";
@@ -454,7 +452,6 @@ function morph(update, from, toId) {
     if (to) to.style.viewTransitionName = "np-cover";
   });
   vt.finished.finally(() => {
-    np.classList.remove("morphing");
     document.querySelectorAll("[style*='view-transition-name']").forEach((el) => (el.style.viewTransitionName = ""));
   });
 }
@@ -472,8 +469,15 @@ function openNowPlaying(from) {
     $("npClose").focus({ preventScroll: true });
     await $("npArt").ready;
   };
-  if (from && from.isConnected && canMorph()) morph(show, from, "npArt");
-  else show();
+  if (from && from.isConnected && canMorph()) return morph(show, from, "npArt");
+  // slide up only on this path; the morph already animates, and replaying it there caused a second pull-up
+  np.classList.add("entering");
+  np.addEventListener("animationend", function done(e) {
+    if (e.target !== np) return;
+    np.classList.remove("entering");
+    np.removeEventListener("animationend", done);
+  });
+  show();
 }
 
 function closeNowPlaying() {
@@ -670,6 +674,13 @@ async function collect(base, t, job) {
     if (kind === "cover") changes.aura = (await auraFromBlob(blob).catch(() => null)) || auraFromId(t.id);
     if (kind === "full") changes.fullCleared = false;
     await patch(t, changes);
+  }
+  // The Shortcut's link is the post's sound; the PC's clip is the video's own audio (every layer). Switch to it now, in place.
+  if (job.files?.clip && t.id === S.currentId && S.ver === "clip") {
+    const at = audio.currentTime, playing = !audio.paused;
+    audio.src = await blobUrl(t, "clip");
+    audio.addEventListener("loadedmetadata", () => jump(at), { once: true });
+    if (playing) audio.play().catch(() => {});
   }
   await PC.freeFiles(base, t.id).catch(() => {});
   const askedForFull = t.want === "full";
