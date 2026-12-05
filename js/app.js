@@ -7,7 +7,8 @@ const audio = $("audio");
 const ms = "mediaSession" in navigator ? navigator.mediaSession : null;
 const STATIONS = ["TikTok", "Identify", "Find", "Match", "Ready"];
 const ACTIVE = new Set(["waiting", "queued", "working", "saving"]);
-const DEFAULTS = { helperUrl: "", capMB: 500, repeat: "one", sort: "added" };
+const DEFAULTS = { helperUrl: "", capMB: 500, repeat: "one", sort: "added", shuffle: false };
+const VIEWS = { all: "Your songs", full: "Full songs", clip: "Clips only", making: "Being made" };
 const SORTS = {
   added: ["Recently added", (a, b) => b.addedAt - a.addedAt],
   title: ["A–Z", (a, b) => a.title.localeCompare(b.title)],
@@ -18,8 +19,10 @@ const motionOk = () => !matchMedia("(prefers-reduced-motion: reduce)").matches;
 const S = {
   tracks: [],
   settings: { ...DEFAULTS },
-  filter: "all",
+  filter: "all", // a category above, or "pl:<id>" for a playlist
   query: "",
+  playlists: [], // [{ id, name, ids: [track ids in order], createdAt }]
+  queue: null, // what next/previous walk through: { label, order: [ids as listed], ids: [ids in play order] }
   currentId: null,
   ver: "full",
   pc: "unset",
@@ -54,6 +57,10 @@ const fmt = (s) => (Number.isFinite(s) && s >= 0 ? `${Math.floor(s / 60)}:${Stri
 const mb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`);
 const bytesOf = (t) => (t.clipBytes || 0) + (t.fullBytes || 0) + (t.coverBytes || 0);
 const current = () => S.tracks.find((t) => t.id === S.currentId);
+const byId = (id) => S.tracks.find((t) => t.id === id);
+const playable = (t) => t.hasClip || t.hasFull || (t.streamUrl && Date.now() < (t.streamExpires || 0));
+const playlistOf = (f = S.filter) => (f.startsWith("pl:") ? S.playlists.find((p) => p.id === f.slice(3)) : null);
+const viewName = () => playlistOf()?.name || VIEWS[S.filter] || VIEWS.all;
 const sorted = () => [...S.tracks].sort((SORTS[S.settings.sort] || SORTS.added)[1]);
 // Two kinds of PC work: saving the clip (automatic on share) and making the full song (only when asked).
 const isMaking = (t) => ACTIVE.has(t.status) && t.want === "full";
@@ -169,6 +176,8 @@ function stepText(t) {
 
 function visible() {
   const q = S.query.trim().toLowerCase();
+  const pl = playlistOf();
+  if (pl) return pl.ids.map(byId).filter((t) => t && (!q || `${t.title} ${t.artist}`.toLowerCase().includes(q)));
   return sorted().filter((t) => {
     if (S.filter === "full" && !t.hasFull) return false;
     if (S.filter === "clip" && (t.hasFull || isMaking(t))) return false;
@@ -200,7 +209,7 @@ function renderLibrary() {
     return h("li", { class: `track${isCur && !playing ? " paused" : ""}`, "aria-current": isCur ? "true" : null },
       art,
       h("span", { class: "track-text" }, h("span", { class: "track-title" }, t.title), trackSub(t, isCur)),
-      h("button", { class: "track-open", type: "button", "aria-label": `Play ${t.title}`, onclick: () => openTrack(t, art) }),
+      h("button", { class: "track-open", type: "button", "aria-label": `Play ${t.title}`, onclick: () => openTrack(t, art, list, viewName()) }),
       h("button", { class: "icon-btn", type: "button", "aria-label": `Options for ${t.title}`, onclick: () => trackMenu(t) }, icon("more")));
   }));
 
@@ -213,7 +222,7 @@ function renderLibrary() {
       const art = artEl(t, "art-tile");
       const isCur = t.id === S.currentId;
       return h("button", { class: `tile${isCur ? " current" : ""}${isCur && !playing ? " paused" : ""}`, type: "button",
-        "aria-label": `Play ${t.title}`, onclick: () => openTrack(t, art) },
+        "aria-label": `Play ${t.title}`, onclick: () => openTrack(t, art, sorted(), VIEWS.all) },
         h("span", { class: "tile-art" }, art,
           isCur ? h("span", { class: "tile-eq eq", "aria-hidden": "true" }, h("i"), h("i"), h("i")) : null),
         h("span", { class: "tile-title" }, t.title),
@@ -221,17 +230,32 @@ function renderLibrary() {
     }));
   }
 
+  const pl = playlistOf();
   $("secHead").hidden = !S.tracks.length;
-  $("count").textContent = list.length === S.tracks.length ? String(S.tracks.length) : `${list.length} of ${S.tracks.length}`;
+  $("secName").textContent = viewName();
+  $("count").textContent = String(list.length);
   $("sortText").textContent = (SORTS[S.settings.sort] || SORTS.added)[0];
+  $("sort").hidden = !!pl; // a playlist keeps the order you built it in
+  $("plMore").hidden = !pl;
+  $("playRow").hidden = !list.some(playable);
   const counts = { all: S.tracks.length, full: S.tracks.filter((t) => t.hasFull).length,
     clip: S.tracks.filter((t) => !t.hasFull && !isMaking(t)).length, making: S.tracks.filter(isMaking).length };
-  document.querySelectorAll(".chip").forEach((c) => {
+  $("plChips").replaceChildren(...S.playlists.map((p) =>
+    h("button", { class: "chip pl", type: "button", "data-filter": `pl:${p.id}` }, p.name)));
+  document.querySelectorAll(".chip[data-filter]").forEach((c) => {
     c.setAttribute("aria-pressed", String(c.dataset.filter === S.filter));
-    c.dataset.count = counts[c.dataset.filter] || "";
+    const p = playlistOf(c.dataset.filter);
+    c.dataset.count = p ? p.ids.filter(byId).length : counts[c.dataset.filter] || "";
   });
   $("empty").hidden = S.tracks.length > 0;
-  $("noResults").hidden = !(S.tracks.length && !list.length);
+  $("plEmpty").hidden = !(pl && S.tracks.length && !pl.ids.some(byId));
+  $("noResults").hidden = !(S.tracks.length && !list.length && $("plEmpty").hidden);
+}
+
+function chooseView(f) {
+  S.filter = playlistOf(f) || VIEWS[f] ? f : "all";
+  renderLibrary();
+  document.querySelector(`.chip[data-filter="${S.filter}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: motionOk() ? "smooth" : "auto" });
 }
 
 function renderPc() {
@@ -313,8 +337,53 @@ async function playTrack(id, { ver, at = 0, autoplay = true, open = false, from 
   renderAll();
 }
 
-/** Tapping a song: the one already loaded keeps its place (and resumes if paused); any other starts fresh. */
-function openTrack(t, from) {
+// ---------------------------------------------------------------- queue: what plays next
+
+function shuffled(ids, first) {
+  const a = ids.filter((id) => id !== first);
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return first ? [first, ...a] : a;
+}
+
+/** Next/previous now walk these songs (the category or playlist you played from), shuffled if shuffle is on. */
+function setQueue(list, label, first) {
+  const order = list.map((t) => t.id);
+  S.queue = { label, order, ids: S.settings.shuffle ? shuffled(order, first) : order };
+  DB.setKV("queue", S.queue);
+}
+
+/** The big Play / Shuffle buttons: play everything you're looking at. */
+async function playView(shuffle) {
+  const list = visible().filter(playable);
+  if (!list.length) return;
+  S.settings.shuffle = shuffle;
+  S.settings.repeat = "all"; // play through the list, not one song on repeat
+  audio.loop = false;
+  await DB.setKV("settings", S.settings);
+  const first = shuffle ? list[Math.floor(Math.random() * list.length)] : list[0];
+  setQueue(list, viewName(), first.id);
+  await playTrack(first.id);
+  toast(`${shuffle ? "Shuffling" : "Playing"} ${viewName()}`);
+}
+
+async function toggleShuffle() {
+  S.settings.shuffle = !S.settings.shuffle;
+  if (S.settings.shuffle && S.settings.repeat === "one") { S.settings.repeat = "all"; audio.loop = false; } // or it would only loop this song
+  await DB.setKV("settings", S.settings);
+  if (S.queue) {
+    S.queue.ids = S.settings.shuffle ? shuffled(S.queue.order, S.currentId) : S.queue.order;
+    DB.setKV("queue", S.queue);
+  }
+  renderNowPlaying();
+}
+
+/** Tapping a song: the one already loaded keeps its place (and resumes if paused); any other starts fresh.
+ *  `list` is what it was tapped in, which becomes the queue. */
+function openTrack(t, from, list, label) {
+  setQueue(list, label, t.id);
   const minimized = !$("mini").hidden; // something's already playing in the bar: stay there, the bar opens it
   if (t.id === S.currentId && audio.src) {
     if (audio.paused) audio.play().catch(() => {});
@@ -335,11 +404,10 @@ function togglePlay() {
 }
 
 function step(dir) {
-  const list = sorted().filter((t) => t.hasClip || t.hasFull || (t.streamUrl && Date.now() < t.streamExpires));
-  if (!list.length) return;
-  const i = list.findIndex((t) => t.id === S.currentId);
-  const next = list[(i + dir + list.length) % list.length];
-  playTrack(next.id);
+  const ids = (S.queue?.ids || sorted().map((t) => t.id)).filter((id) => { const t = byId(id); return t && playable(t); });
+  if (!ids.length) return;
+  const i = ids.indexOf(S.currentId);
+  playTrack(i < 0 ? ids[0] : ids[(i + dir + ids.length) % ids.length]);
 }
 
 /** Switch clip <-> full and land on the same moment of the song. */
@@ -421,7 +489,9 @@ function renderNowPlaying() {
 
   const rep = S.settings.repeat === "one";
   $("repeat").setAttribute("aria-pressed", String(rep));
-  $("repeatText").textContent = rep ? "Repeat this song" : "Play through library";
+  $("repeatText").textContent = rep ? "Repeat this song" : "Play through";
+  $("shuffle").setAttribute("aria-pressed", String(!!S.settings.shuffle));
+  document.querySelector(".np-from").textContent = S.queue?.label ? `Playing from ${S.queue.label}` : "From your library";
 
   const speed = t.speed && Math.abs(t.speed - 1) >= 0.01
     ? `${t.speed.toFixed(2)}× (${Math.round(Math.abs(1 - t.speed) * 100)}% ${t.speed < 1 ? "slower" : "faster"})` : null;
@@ -562,6 +632,9 @@ function trackMenu(t) {
   if (findLabel(t)) items.push({ label: findLabel(t), icon: "search", run: () => findFull(t) });
   if (t.hasFull) items.push({ label: "Wrong version? Search again", icon: "refresh", run: () => searchAgain(t) });
   if (t.hasFull) items.push({ label: "Remove full song from phone", icon: "trash", run: () => removeFull(t) });
+  items.push({ label: "Add to playlist", icon: "list", run: () => addToPlaylistMenu(t) });
+  const pl = playlistOf();
+  if (pl?.ids.includes(t.id)) items.push({ label: `Remove from ${pl.name}`, icon: "trash", run: () => togglePlaylist(pl, t) });
   items.push({ label: t.hasFull ? "Replace full song with a file" : "Add full song from a file", icon: "note", run: () => pickFullFile(t) });
   items.push({ label: "Open on TikTok", icon: "link", run: () => window.open(t.tiktokUrl, "_blank", "noopener") });
   items.push({ label: "Delete from Musify", icon: "trash", danger: true, run: () => confirmDelete(t) });
@@ -591,6 +664,111 @@ function pickFullFile(t) {
   input.click();
 }
 
+// ---------------------------------------------------------------- playlists
+
+const savePlaylists = () => DB.setKV("playlists", S.playlists);
+
+/** Ask for a playlist name in a small sheet at the top of the screen; resolves to the name or null. */
+function askName(title, initial, action) {
+  $("nameTitle").textContent = title;
+  $("nameSave").textContent = action;
+  $("nameInput").value = initial;
+  openSheet("nameSheet");
+  $("nameInput").focus(); // straight away, inside the tap, so iOS raises the keyboard
+  $("nameInput").select(); // renaming: typing replaces the old name
+  return new Promise((resolve) => {
+    const done = (v) => {
+      $("nameForm").onsubmit = $("nameSave").onclick = $("nameInput").onkeydown = $("nameCancel").onclick = $("nameSheet").onclick = null;
+      closeSheet("nameSheet");
+      resolve(v);
+    };
+    // handled directly (not left to form submission), which some embedded browsers block
+    const submit = (e) => {
+      e.preventDefault();
+      const v = $("nameInput").value.trim();
+      v ? done(v) : $("nameInput").focus();
+    };
+    $("nameForm").onsubmit = $("nameSave").onclick = submit;
+    $("nameInput").onkeydown = (e) => e.key === "Enter" && submit(e);
+    $("nameCancel").onclick = () => done(null);
+    $("nameSheet").onclick = (e) => e.target.id === "nameSheet" && done(null);
+  });
+}
+
+async function newPlaylist(withTrack) {
+  const name = await askName("New playlist", "", "Create");
+  if (!name) return;
+  const p = { id: crypto.randomUUID(), name, ids: withTrack ? [withTrack.id] : [], createdAt: Date.now() };
+  S.playlists.push(p);
+  await savePlaylists();
+  if (withTrack) {
+    toast(`Added to ${name}`);
+    renderLibrary();
+  } else {
+    chooseView(`pl:${p.id}`);
+    openPicker(p); // a new playlist starts by picking its songs
+  }
+}
+
+function addToPlaylistMenu(t) {
+  showActions(`Add “${t.title}” to`, [
+    ...S.playlists.map((p) => ({ label: p.name, icon: p.ids.includes(t.id) ? "check" : "plus", run: () => togglePlaylist(p, t) })),
+    { label: "New playlist", icon: "plus", run: () => newPlaylist(t) },
+  ]);
+}
+
+async function togglePlaylist(p, t, quiet = false) {
+  const had = p.ids.includes(t.id);
+  p.ids = had ? p.ids.filter((id) => id !== t.id) : [...p.ids, t.id];
+  await savePlaylists();
+  if (!quiet) toast(had ? `Removed from ${p.name}` : `Added to ${p.name}`);
+  renderLibrary();
+}
+
+function playlistMenu(p) {
+  showActions(p.name, [
+    { label: "Add or remove songs", icon: "list", run: () => openPicker(p) },
+    { label: "Rename", icon: "edit", run: async () => {
+      const name = await askName("Rename playlist", p.name, "Save");
+      if (!name) return;
+      if (S.queue?.label === p.name) { S.queue.label = name; DB.setKV("queue", S.queue); }
+      p.name = name;
+      await savePlaylists();
+      renderAll();
+    } },
+    { label: "Delete playlist", icon: "trash", danger: true, run: () => showActions(`Delete “${p.name}”? The songs stay in your library.`, [
+      { label: "Delete playlist", icon: "trash", danger: true, run: async () => {
+        S.playlists = S.playlists.filter((x) => x !== p);
+        await savePlaylists();
+        chooseView("all");
+        toast("Playlist deleted");
+      } },
+    ]) },
+  ]);
+}
+
+let pickerFor = null;
+function openPicker(p) {
+  pickerFor = p;
+  renderPicker();
+  openSheet("picker");
+}
+
+function renderPicker() {
+  const p = pickerFor;
+  if (!p) return;
+  $("pickerTitle").textContent = p.name;
+  $("pickList").replaceChildren(...sorted().map((t) => {
+    const on = p.ids.includes(t.id);
+    return h("li", {}, h("button", { class: "pick", type: "button", role: "checkbox", "aria-checked": String(on),
+      onclick: async () => { await togglePlaylist(p, t, true); renderPicker(); } },
+      artEl(t, "art-sm"),
+      h("span", { class: "track-text" }, h("span", { class: "track-title" }, t.title),
+        h("span", { class: "track-sub" }, [t.artist, t.hasFull ? "Full song" : "Clip"].filter(Boolean).join(" · "))),
+      h("span", { class: "check", "aria-hidden": "true" }, icon("check"))));
+  }));
+}
+
 function confirmDelete(t) {
   showActions(`Delete “${t.title}”? This removes it from this phone and from your PC's list.`, [
     { label: "Delete song", icon: "trash", danger: true, run: () => deleteSong(t) },
@@ -615,6 +793,10 @@ async function deleteSong(t, message = "Deleted") {
   dropUrl(t, "clip"); dropUrl(t, "full"); dropUrl(t, "cover");
   S.tracks = S.tracks.filter((x) => x !== t);
   await DB.deleteTrack(t.id);
+  if (S.playlists.some((p) => p.ids.includes(t.id))) {
+    for (const p of S.playlists) p.ids = p.ids.filter((id) => id !== t.id);
+    await savePlaylists();
+  }
   const pending = await DB.getKV("forget", []);
   await DB.setKV("forget", [...pending, t.id]);
   toast(message);
@@ -843,6 +1025,7 @@ async function handleLink() {
     navigator.storage?.persist?.();
     toast("Added to Musify");
   }
+  setQueue(sorted(), VIEWS.all, t.id);
   await playTrack(t.id, { open: true });
 }
 
@@ -859,7 +1042,18 @@ function renderAll() {
 
 function wire() {
   $("search").addEventListener("input", (e) => { S.query = e.target.value; renderLibrary(); });
-  document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => { S.filter = c.dataset.filter; renderLibrary(); }));
+  $("chips").addEventListener("click", (e) => {
+    const c = e.target.closest(".chip");
+    if (c?.id === "newPl") newPlaylist();
+    else if (c) chooseView(c.dataset.filter);
+  });
+  $("playAll").addEventListener("click", () => playView(false));
+  $("shuffleAll").addEventListener("click", () => playView(true));
+  $("plMore").addEventListener("click", () => playlistOf() && playlistMenu(playlistOf()));
+  $("plAdd").addEventListener("click", () => playlistOf() && openPicker(playlistOf()));
+  $("pickerDone").addEventListener("click", () => closeSheet("picker"));
+  $("picker").addEventListener("click", (e) => e.target.id === "picker" && closeSheet("picker"));
+  $("shuffle").addEventListener("click", toggleShuffle);
   $("pcPill").addEventListener("click", () => { renderStorage(); openSheet("settings"); });
   $("openSettings").addEventListener("click", () => { renderStorage(); openSheet("settings"); });
   $("closeSettings").addEventListener("click", () => closeSheet("settings"));
@@ -935,7 +1129,9 @@ function wire() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!$("actions").hidden) closeSheet("actions");
+    if (!$("nameSheet").hidden) $("nameCancel").click();
+    else if (!$("actions").hidden) closeSheet("actions");
+    else if (!$("picker").hidden) closeSheet("picker");
     else if (!$("settings").hidden) closeSheet("settings");
     else closeNowPlaying();
   });
@@ -959,6 +1155,8 @@ async function start() {
   wire();
   S.settings = { ...DEFAULTS, ...(await DB.getKV("settings", {})) };
   S.tracks = await DB.allTracks();
+  S.playlists = await DB.getKV("playlists", []);
+  S.queue = await DB.getKV("queue", null);
   const last = await DB.getKV("current", null);
   if (last && S.tracks.some((t) => t.id === last)) {
     S.currentId = last;

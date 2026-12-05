@@ -128,6 +128,14 @@ svg { width: 24px; height: 24px; display: block; }
 .chip[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: transparent; }
 .chip:not([data-count=""])::after { content: attr(data-count); margin-left: 7px; font-variant-numeric: tabular-nums; opacity: 0.55; }
 .chip[data-filter="all"]::after { content: none; }
+.chip-sep { flex: none; width: 1px; margin: 7px 2px; background: var(--line); }
+.pl-chips { display: contents; }
+.chip.pl { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip.new {
+  display: inline-flex; align-items: center; gap: 6px; padding: 0 14px 0 11px;
+  background: transparent; border-style: dashed; border-color: rgb(255 255 255 / 0.2); color: var(--soft);
+}
+.chip.new svg { width: 16px; height: 16px; }
 
 /* ---------- shelf: jump back in ---------- */
 .sec-title { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -0.02em; }
@@ -155,6 +163,19 @@ svg { width: 24px; height: 24px; display: block; }
   font-size: 13px; font-weight: 700; color: var(--soft);
 }
 .sort svg { width: 16px; height: 16px; }
+#secName { overflow-wrap: anywhere; }
+#plMore { flex: none; margin-right: -8px; }
+
+/* play or shuffle whatever you're looking at */
+.play-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 10px; }
+.play-row .btn { min-height: 46px; }
+.play-row .btn svg { width: 18px; height: 18px; }
+.btn.tint {
+  background: color-mix(in srgb, var(--aura) 32%, white); color: #0b0b0e;
+  box-shadow: 0 12px 26px -16px var(--aura);
+}
+.pl-empty { display: grid; justify-items: center; gap: 4px; padding: 34px 0 10px; text-align: center; }
+.pl-empty p { margin: 0 0 12px; color: var(--muted); font-size: 15px; }
 
 /* ---------- track rows ---------- */
 .tracks { list-style: none; margin: 4px 0 0; padding: 0; }
@@ -316,7 +337,7 @@ svg { width: 24px; height: 24px; display: block; }
 }
 .np-head { display: flex; align-items: center; justify-content: space-between; margin: 0 -10px 10px; }
 .np-head .icon-btn { color: var(--text); }
-.np-from { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: rgb(255 255 255 / 0.7); }
+.np-from { max-width: 62vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: rgb(255 255 255 / 0.7); }
 .np-art-wrap { display: grid; place-items: center; padding: 14px 0 26px; }
 .np .art-xl {
   box-shadow: 0 30px 60px -20px rgb(0 0 0 / 0.75), 0 10px 70px -30px var(--aura);
@@ -417,7 +438,7 @@ svg { width: 24px; height: 24px; display: block; }
 .t-play svg, .mini-play svg { animation: morph 260ms var(--out); }
 @keyframes morph { from { transform: scale(0.6) rotate(-20deg); opacity: 0; } }
 
-.np-row { display: flex; justify-content: center; margin-bottom: 26px; }
+.np-row { display: flex; justify-content: center; gap: 8px; margin-bottom: 26px; }
 .repeat {
   display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px; border-radius: 999px;
   font-size: 13px; font-weight: 700; color: var(--muted); background: rgb(255 255 255 / 0.05);
@@ -507,6 +528,33 @@ svg { width: 24px; height: 24px; display: block; }
   background: rgb(30 30 38 / 0.92); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px);
 }
 @keyframes fade { from { opacity: 0; } }
+
+/* naming a playlist: drops in from the top, clear of the keyboard */
+.ask .actions-body { top: calc(14px + var(--safe-t)); bottom: auto; animation: drop-in 320ms var(--out) both; }
+.ask .actions-group, .ask .action.cancel { background: #1e1e26; } /* solid: the busy header would show through glass */
+@keyframes drop-in { from { transform: translateY(-28px); opacity: 0; } }
+.ask input {
+  display: block; width: 100%; height: 54px; padding: 0 18px; border: 0; border-bottom: 1px solid var(--line);
+  background: transparent; font-size: 17px; font-weight: 600; outline: none;
+}
+.ask input::placeholder { color: var(--muted); font-weight: 500; }
+.action.save { justify-content: center; width: 100%; border-top: 0; font-weight: 800; color: color-mix(in srgb, var(--aura) 45%, white); }
+
+/* playlist song picker */
+.picker-hint { margin: 0 0 6px; }
+.pick-list { list-style: none; margin: 0; padding: 0; }
+.pick {
+  width: 100%; display: grid; grid-template-columns: 44px 1fr 28px; align-items: center; gap: 12px;
+  padding: 8px 0; text-align: left; transition: transform 160ms var(--out);
+}
+.pick:active { transform: scale(0.985); }
+.pick .track-sub { font-size: 12.5px; }
+.check {
+  width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: transparent;
+  box-shadow: inset 0 0 0 1.5px rgb(255 255 255 / 0.25); transition: background 200ms, color 200ms, box-shadow 200ms;
+}
+.check svg { width: 16px; height: 16px; }
+.pick[aria-checked="true"] .check { background: color-mix(in srgb, var(--aura) 45%, white); color: #0b0b0e; box-shadow: none; }
 
 /* ---------- toast ---------- */
 .toast {

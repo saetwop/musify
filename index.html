@@ -34,6 +34,11 @@
     <symbol id="i-trash" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9.5 7V4.8h5V7M6.5 7l.8 12.2a1.5 1.5 0 0 0 1.5 1.3h6.4a1.5 1.5 0 0 0 1.5-1.3L17.5 7"/></g></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.5"/><path d="M20 3.5v5h-5"/></g></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-8.5 8.5M18 14v4.5A1.5 1.5 0 0 1 16.5 20h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/></g></symbol>
+    <symbol id="i-shuffle" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h3.2c2 0 3.2 1 4.2 2.7l2.6 4.6c1 1.7 2.2 2.7 4.2 2.7H20M3 17h3.2c1.3 0 2.3-.4 3.1-1.2M14.6 8.2c.8-.8 1.8-1.2 3.1-1.2H20M17.5 4.5 20 7l-2.5 2.5M17.5 14.5 20 17l-2.5 2.5"/></g></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></g></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></g></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h13M4 11.5h13M4 17h7M17.5 14v6M14.5 17h6"/></g></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16zM13.5 6.5l4 4"/></g></symbol>
     <symbol id="i-pc" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></g></symbol>
   </defs>
 </svg>
@@ -52,11 +57,14 @@
     <input id="search" name="search" type="search" placeholder="Search your songs…" autocomplete="off" aria-label="Search your songs">
   </div>
 
-  <nav class="chips" aria-label="Filter songs">
+  <nav class="chips" id="chips" aria-label="Categories and playlists">
     <button class="chip" type="button" data-filter="all" aria-pressed="true">All</button>
     <button class="chip" type="button" data-filter="full" aria-pressed="false">Full songs</button>
     <button class="chip" type="button" data-filter="clip" aria-pressed="false">Clips only</button>
     <button class="chip" type="button" data-filter="making" aria-pressed="false">Being made</button>
+    <span class="chip-sep" aria-hidden="true"></span>
+    <span class="pl-chips" id="plChips"></span>
+    <button class="chip new" id="newPl" type="button"><svg aria-hidden="true"><use href="#i-plus"/></svg>New playlist</button>
   </nav>
 
   <section class="shelf" id="shelf" aria-labelledby="shelfTitle" hidden>
@@ -64,8 +72,13 @@
     <div class="shelf-row" id="shelfRow"></div>
   </section>
   <div class="sec-head" id="secHead" hidden>
-    <h2 class="sec-title" id="songsTitle">Your songs <span class="count" id="count"></span></h2>
+    <h2 class="sec-title" id="songsTitle"><span id="secName">Your songs</span> <span class="count" id="count"></span></h2>
     <button class="sort" id="sort" type="button" aria-label="Change sort order"><span id="sortText">Recently added</span><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+    <button class="icon-btn" id="plMore" type="button" aria-label="Playlist options" hidden><svg><use href="#i-more"/></svg></button>
+  </div>
+  <div class="play-row" id="playRow" hidden>
+    <button class="btn tint" id="playAll" type="button"><svg aria-hidden="true"><use href="#i-play"/></svg>Play</button>
+    <button class="btn ghost" id="shuffleAll" type="button"><svg aria-hidden="true"><use href="#i-shuffle"/></svg>Shuffle</button>
   </div>
   <ol class="tracks" id="tracks" aria-labelledby="songsTitle"></ol>
 
@@ -86,6 +99,10 @@
     <p class="muted">It plays right away. Tap <b>Find full song</b> whenever you want the whole thing.</p>
   </section>
   <p class="no-results muted" id="noResults" hidden>No songs match that search.</p>
+  <div class="pl-empty" id="plEmpty" hidden>
+    <p>Nothing in this playlist yet.</p>
+    <button class="btn ghost" id="plAdd" type="button"><svg aria-hidden="true"><use href="#i-list"/></svg>Add songs</button>
+  </div>
 </main>
 
 <!-- floating mini player -->
@@ -143,6 +160,9 @@
     </div>
 
     <div class="np-row">
+      <button class="repeat" id="shuffle" type="button" aria-pressed="false">
+        <svg aria-hidden="true"><use href="#i-shuffle"/></svg><span>Shuffle</span>
+      </button>
       <button class="repeat" id="repeat" type="button" aria-pressed="true">
         <svg aria-hidden="true"><use href="#i-repeat"/></svg><span id="repeatText">Repeat this song</span>
       </button>
@@ -205,6 +225,30 @@
 </section>
 
 <!-- action sheet -->
+<!-- pick the songs in a playlist -->
+<section class="sheet" id="picker" role="dialog" aria-modal="true" aria-labelledby="pickerTitle" hidden>
+  <div class="sheet-body">
+    <header class="sheet-head">
+      <h2 id="pickerTitle">Playlist</h2>
+      <button class="text-btn" id="pickerDone" type="button">Done</button>
+    </header>
+    <p class="muted small picker-hint">Tap songs to add or remove them.</p>
+    <ul class="pick-list" id="pickList"></ul>
+  </div>
+</section>
+
+<!-- name a playlist (sits at the top so the keyboard never covers it) -->
+<div class="actions ask" id="nameSheet" role="dialog" aria-modal="true" aria-labelledby="nameTitle" hidden>
+  <form class="actions-body" id="nameForm">
+    <div class="actions-group">
+      <p class="actions-title" id="nameTitle">New playlist</p>
+      <input id="nameInput" name="playlist" maxlength="60" placeholder="Playlist name" autocomplete="off" enterkeyhint="done" aria-label="Playlist name">
+      <button class="action save" id="nameSave" type="submit">Create</button>
+    </div>
+    <button class="action cancel" id="nameCancel" type="button">Cancel</button>
+  </form>
+</div>
+
 <div class="actions" id="actions" role="dialog" aria-modal="true" aria-labelledby="actionsTitle" hidden>
   <div class="actions-body">
     <div class="actions-group">
