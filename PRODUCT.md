@@ -37,7 +37,7 @@ It plays the exact TikTok edit, not the closest official song. Spotify and Apple
 - Storage: songs are stored on the phone (IndexedDB) up to a cap the user sets; every track keeps a small recipe so cleared full versions can be rebuilt by the PC. The PC keeps no audio, only the recipe list.
 - Can't run on the phone alone: YouTube download, Shazam fingerprinting and audio processing need the PC. Web pages can't read TikTok's audio bytes (no CORS), so saving a clip also needs the PC.
 - TikTok audio links expire after about 31 hours.
-- Real remixes (new beats, mashups) can't be recreated; slowed/sped-up edits can, reverb approximately.
+- Real remixes (new beats, mashups) can't be recreated; slowed/sped-up edits can, reverb approximately. Mashups and fan edits are found when someone uploaded them to YouTube: an upload counts only if its audio contains the clip unchanged. A full song that doesn't match the clip is never saved; the user gets the clip and a note instead.
 - Musify is used in a Safari tab, not added to the Home Screen: the Shortcut opens Safari, and Home Screen web apps have separate storage on iOS.
 
 ## Brand Commitments

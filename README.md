@@ -31,6 +31,9 @@ speed, pitch and reverb).
 - TikTok → Share → More → **Play Tiktok Audio**. Musify opens in Safari and plays the sound. If the PC is
   on, the clip is saved to the phone (TikTok's links stop working after about a day).
 - Tap **Find full song** on a song when you want the whole thing. Nothing is searched automatically.
+  The PC tries, in order: the exact release Shazam names; a YouTube upload whose audio contains your clip
+  unchanged (how edits and mashups are found); the original song rebuilt at the clip's speed, pitch and reverb.
+  A result that doesn't sound like your clip (a mashup with no upload, heavy talking) is not saved.
 - Settings → storage limit: over it, the full songs played longest ago are removed (clips stay) and can be
   made again from their recipe.
 

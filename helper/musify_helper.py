@@ -48,6 +48,14 @@ WETS = [0.0, 0.15, 0.3, 0.5, 0.75]
 VERSION_WORDS = ("slowed", "sped up", "speed up", "reverb", "nightcore", "remix", "live", "cover",
                  "8d", "bass boosted", "hour", "loop", "instrumental", "karaoke", "lyrics video")
 ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+# Match scores (similarity of the clip to the same moment of a candidate song). Calibrated on real runs:
+# the exact BABY release scored 0.96, a rebuilt slowed+reverb edit 0.88. Rebuilt songs below REBUILD_MIN
+# don't really sound like the clip (mashups, heavy talking), so they are not saved. Calibrated in --selftest notes.
+EXACT_MIN = 0.90
+REBUILD_MIN = 0.75
+GENERIC_TAGS = {"fyp", "foryou", "foryoupage", "fy", "fypシ", "viral", "trending", "trend", "song", "songs", "music",
+                "edit", "edits", "tiktok", "xyzbca", "abcxyz", "explore", "capcut", "lyrics", "audio", "sound",
+                "sounds", "speedsongs", "slowedsongs", "tipografia", "typography"}
 # shazamio leaves its HTTP sessions for the garbage collector; hide that harmless noise
 for name in ("asyncio", "aiohttp_retry", "aiohttp"):
     logging.getLogger(name).setLevel(logging.CRITICAL)
@@ -338,15 +346,78 @@ def youtube_candidates(artist, title):
     return scored[:3]
 
 
-def download_youtube(vid, work):
+def download_youtube(vid, work, fmt="bestaudio"):
     for f in work.glob("src.*"):
         f.unlink()
-    yt_dlp("-q", "--no-playlist", "-f", "bestaudio", "-o", str(work / "src.%(ext)s"),
+    yt_dlp("-q", "--no-playlist", "-f", fmt, "-o", str(work / "src.%(ext)s"),
            f"https://www.youtube.com/watch?v={vid}")
     found = list(work.glob("src.*"))
     if not found:
         raise RuntimeError("download produced no file")
     return found[0]
+
+
+def search_queries(info, track, S):
+    """YouTube searches for an upload of this exact edit or mashup, most specific first."""
+    qs = []
+    if track:
+        edit = "slowed" if S < 0.97 else "sped up" if S > 1.03 else ""
+        qs.append(" ".join(filter(None, [track.get("title"), track.get("subtitle"), edit])))
+    music_title = clean_text(info.get("musicTitle"))
+    if music_title and not music_title.lower().startswith("original sound"):
+        qs.append(music_title)  # creators often name their sound "song a x song b mashup"
+    qs += [clean_text(s) for s in info.get("suggested") or []]  # TikTok's own search suggestion
+    words = [w for w in re.findall(r"[^\s#@]+", re.sub(r"@\S+", " ", info.get("desc") or ""))
+             if w.lower() not in GENERIC_TAGS]
+    if words:
+        qs.append(" ".join(words[:8]))
+    seen, out = set(), []
+    for q in qs:
+        k = q.lower().strip()
+        if len(k) >= 3 and k not in seen:
+            seen.add(k)
+            out.append(q.strip())
+    return out[:4]
+
+
+def clip_match(clip_audio, full):
+    """How closely `full` contains the clip as is: (similarity 0..1, offset seconds)."""
+    if len(full) < len(clip_audio) + 10 * ASR:
+        return 0.0, None
+    off, conf = align(clip_audio, full)
+    if conf < 4:
+        return 0.0, None
+    seg = full[int(off * ASR): int(off * ASR) + len(clip_audio)]
+    return similarity(band_features(clip_audio), band_features(seg)), off
+
+
+def find_exact_upload(info, track, S, clip_audio, work):
+    """A YouTube upload whose audio contains this clip unchanged (the edit or mashup itself), or None."""
+    clip_len = len(clip_audio) / ASR
+    seen, cands = set(), []
+    for q in search_queries(info, track, S):
+        try:
+            data = json.loads(yt_dlp("--flat-playlist", "-J", f"ytsearch5:{q}", timeout=120))
+        except Exception as e:
+            log("  search failed:", q, e)
+            continue
+        for e in data.get("entries") or []:
+            d = e.get("duration")
+            if e.get("id") and e["id"] not in seen and d and clip_len + 15 <= d <= 900:
+                seen.add(e["id"])
+                cands.append((e["id"], e.get("title")))
+    for vid, title in cands[:8]:
+        try:
+            f = download_youtube(vid, work, "worstaudio")  # small download, enough to compare
+            sim, _ = clip_match(clip_audio, load_audio(f))
+            f.unlink(missing_ok=True)
+        except Exception as e:
+            log("  check failed:", vid, e)
+            continue
+        log(f"  exact check {sim:.3f}  {title}")
+        if sim >= EXACT_MIN:
+            return vid, title
+    return None
 
 
 def verify_source(src, track, work, score):
@@ -419,46 +490,84 @@ def save_cover(urls, out):
     raw.unlink(missing_ok=True)
 
 
-def make_full(tid, work, rec, clip_audio, clip_rms):
-    """Find the source, match the edit, write full.m4a. Returns metadata updates."""
-    track = rec["_track"]
-    S, P = rec["speed"], rec["pitch"]
-    step(tid, 2)
-    vid = rec.get("youtubeId")
-    candidates = [(9, vid, rec.get("youtubeTitle"), 0)] if vid else youtube_candidates(track["subtitle"], track["title"])
-    src = None
-    for score, cid, ctitle, _ in candidates:
-        try:
-            f = download_youtube(cid, work)
-        except Exception as e:
-            log("  youtube download failed:", e)
-            continue
-        if vid or verify_source(f, track, work, score):
-            src, vid, ytitle = f, cid, ctitle
-            break
-        log(f"  rejected {cid} ({ctitle})")
-    if not src:
-        return {"note": "Couldn't find this exact song on YouTube, so only the TikTok clip is saved."}
+NOT_FOUND = "Couldn't find a full version of this sound, so only the TikTok clip is saved."
 
-    step(tid, 3)
-    wet, offset = rec.get("reverb"), rec.get("clipOffset")
-    if wet is None:  # first build: measure reverb and where the clip sits in the song
+
+def sources(work, rec, info, clip_audio):
+    """Candidate full songs, best bet first, searched only when the previous one didn't fit.
+    Yields (file, kind, S, P, youtube id, youtube title)."""
+    track, S, P = rec.get("_track"), rec["speed"], rec["pitch"]
+    exact_release = bool(track) and abs(S - 1) < 0.01 and abs(P - 1) < 0.01
+
+    def upload():
+        hit = find_exact_upload(info, track, S, clip_audio, work)
+        if hit:
+            yield download_youtube(hit[0], work), "upload", 1.0, 1.0, hit[0], hit[1]
+
+    def original():
+        for score, cid, ctitle, _ in youtube_candidates(track["subtitle"], track["title"]) if track else []:
+            try:
+                f = download_youtube(cid, work)
+            except Exception as e:
+                log("  youtube download failed:", e)
+                continue
+            if verify_source(f, track, work, score):
+                yield f, ("release" if exact_release else "recreated"), S, P, cid, ctitle
+                return
+            log(f"  rejected {cid} ({ctitle})")
+
+    # an unchanged release is the best source; otherwise an upload of the edit itself beats a rebuild
+    yield from (original() if exact_release else upload())
+    yield from (upload() if exact_release else original())
+
+
+def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild):
+    """Write full.m4a for this clip. Returns metadata updates (a note instead when nothing fits)."""
+    step(tid, 2)
+    if rebuild:  # same source and settings as last time
+        src = download_youtube(rec["youtubeId"], work)
+        step(tid, 3)
+        duration = render_full(src, rec["speed"], rec["pitch"], rec.get("reverb") or 0.0, work / "full.m4a", clip_rms)
+        src.unlink(missing_ok=True)
+        return {"fullDuration": round(duration, 2), "note": ""}
+
+    rejected = None
+    for src, kind, S, P, vid, ytitle in sources(work, rec, info, clip_audio):
+        step(tid, 3)
         dry = load_audio(src, ASR, 1, speed_filter(S, P))
         offset, conf = align(clip_audio, dry)
-        log(f"  clip sits at {offset:.1f}s (confidence {conf:.1f})")
+        wet, best = 0.0, 0.0
         if conf >= 4:
             seg = dry[int(offset * ASR): int(offset * ASR) + len(clip_audio)]
-            wet, scores = estimate_reverb(clip_audio, seg)
-            log("  reverb scores", [round(s, 3) for s in scores], "->", wet)
+            if kind == "upload":
+                best = similarity(band_features(clip_audio), band_features(seg))
+            else:
+                wet, scores = estimate_reverb(clip_audio, seg)
+                best = max(scores)
+        log(f"  {kind} {ytitle}: clip at {offset:.1f}s, confidence {conf:.1f}, match {best:.3f}, reverb {wet}")
+        if best < REBUILD_MIN:  # this song alone doesn't sound like the clip: a mashup, or heavy talking
+            src.unlink(missing_ok=True)
+            rejected = rejected or (rec.get("_track") or {}).get("title")
+            step(tid, 2)
+            continue
+        duration = render_full(src, S, P, wet, work / "full.m4a", clip_rms)
+        src.unlink(missing_ok=True)
+        if kind == "release" and wet > 0:  # the release with reverb added on top
+            kind = "recreated"
+        if kind == "upload":
+            label = "Full version from YouTube"
+        elif kind == "release":
+            tag = version_tag(rec["_track"]["title"])
+            label = "Official release" + (f" · {tag}" if tag else "")
         else:
-            offset, wet = None, 0.0
-    duration = render_full(src, S, P, wet, work / "full.m4a", clip_rms)
-    src.unlink(missing_ok=True)
-    kind = "recreated" if abs(S - 1) >= 0.01 or abs(P - 1) >= 0.01 or wet > 0 else "release"
-    tag = version_tag(track["title"])
-    label = ("Official release" + (f" · {tag}" if tag else "")) if kind == "release" else recreated_label(S, P, wet)
-    return {"kind": kind, "label": label, "youtubeId": vid, "youtubeTitle": ytitle, "reverb": wet,
-            "clipOffset": offset, "fullDuration": round(duration, 2), "note": ""}
+            label = recreated_label(S, P, wet)
+        return {"kind": kind, "label": label, "youtubeId": vid, "youtubeTitle": ytitle, "reverb": wet,
+                "speed": round(S, 4), "pitch": round(P, 4), "clipOffset": offset,
+                "fullDuration": round(duration, 2), "note": ""}
+    if rejected:
+        return {"note": f"This clip mixes in other audio (like a mashup), and no upload of it was found on "
+                        f"YouTube. {rejected} alone wouldn't match it, so only the TikTok clip is saved."}
+    return {"note": NOT_FOUND}
 
 
 def process(tid, mode):
@@ -485,27 +594,26 @@ def process(tid, mode):
             update(tid, status="done", step=4, stepText=STEPS[4], kind=rec.get("kind") or "clip",
                    label=rec.get("label") or "TikTok clip", **(meta | names))
             return
-        if mode == "rebuild" and rec.get("youtubeId"):
-            rec["_track"] = {"title": rec["title"], "subtitle": rec["artist"]}
-        else:
+        rebuild = mode == "rebuild" and bool(rec.get("youtubeId"))
+        if not rebuild:
+            for k in ("youtubeId", "youtubeTitle", "reverb", "clipOffset", "note"):  # fresh search
+                rec.pop(k, None)
             step(tid, 1)
             hit = identify(clip, work)
-            if not hit:
+            if hit:
+                track = hit["track"]
+                images = track.get("images") or {}
+                save_cover([images.get("coverarthq") or images.get("coverart")] + info["covers"], work / "cover.jpg")
+                meta.update(title=track.get("title"), artist=track.get("subtitle"), shazamKey=track.get("key"),
+                            appleMusicUrl=first_url(track, "https://music.apple.com"), speed=round(hit["S"], 4),
+                            pitch=round(hit["P"], 4), kind="clip", label="TikTok clip")
+                rec["_track"] = track
+            else:  # Shazam doesn't know it: an upload of the exact sound may still exist
                 save_cover(info["covers"], work / "cover.jpg")
-                update(tid, status="done", step=4, stepText=STEPS[4], kind="clip", label="TikTok clip",
-                       note="Shazam doesn't know this sound, so it stays a TikTok clip.", **(meta | tiktok_names))
-                return
-            track = hit["track"]
-            images = track.get("images") or {}
-            save_cover([images.get("coverarthq") or images.get("coverart")] + info["covers"], work / "cover.jpg")
-            meta.update(title=track.get("title"), artist=track.get("subtitle"), shazamKey=track.get("key"),
-                        appleMusicUrl=first_url(track, "https://music.apple.com"), speed=round(hit["S"], 4),
-                        pitch=round(hit["P"], 4), kind="clip", label="TikTok clip")
+                meta.update(tiktok_names, speed=1.0, pitch=1.0, kind="clip", label="TikTok clip")
+                rec["_track"] = None
             update(tid, **meta)
-            rec["_track"] = track
-        rec.setdefault("speed", 1.0)
-        rec.setdefault("pitch", 1.0)
-        extra = make_full(tid, work, rec, clip_audio, clip_rms)
+        extra = make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild)
         rec.pop("_track", None)
         update(tid, status="done", step=4, stepText=STEPS[4], **(meta | extra))
     except Fail as e:
@@ -676,6 +784,9 @@ def selftest():
     assert abs(S - 0.8889) < 0.001 and abs(P - 0.8889) < 0.001
     assert speed_filter(0.9, 0.9).count("atempo") == 0 and "atempo=0.90000" in speed_filter(0.9, 1.0)
     assert recreated_label(0.889, 0.889, 0.3) == "Recreated · 0.89× · reverb"
+    qs = search_queries({"desc": "BABY #camo #fyp", "musicTitle": "original sound", "suggested": ["baby camo jey"]},
+                        {"title": "BABY (feat. CAMO & JEY)", "subtitle": "DJ ROOTS"}, 0.89)
+    assert qs == ["BABY (feat. CAMO & JEY) DJ ROOTS slowed", "baby camo jey", "BABY camo"], qs
     rng = np.random.default_rng(1)
     beats = np.zeros(ASR * 40)
     for t in rng.uniform(0, 39.5, 120):  # random clicks so the alignment has one right answer
@@ -691,6 +802,13 @@ def selftest():
     assert w in (0.3, 0.5, 0.75), w
     w0, _ = estimate_reverb(clip, clip)
     assert w0 == 0.0, w0
+    sim, off = clip_match(clip, music)
+    assert sim > EXACT_MIN and abs(off - 12.5) < 0.05, (sim, off)
+    rng2, other = np.random.default_rng(2), np.zeros(ASR * 40)  # same kind of sound, different "song"
+    for t in rng2.uniform(0, 39.5, 120):
+        i = int(t * ASR)
+        other[i:i + 400] += rng2.standard_normal(400) * np.exp(-np.arange(400) / 80)
+    assert clip_match(clip, other)[0] < REBUILD_MIN
     print("selftest ok")
 
 
