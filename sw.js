@@ -1,5 +1,5 @@
 // Keeps the Musify app itself available offline. Songs live in IndexedDB, not here.
-const CACHE = "musify-v3";
+const CACHE = "musify-v4";
 const SHELL = [
   "./", "index.html", "css/app.css", "js/app.js", "js/db.js", "js/pc.js", "js/color.js",
   "fonts/PlusJakartaSans-latin.woff2", "icons/icon.svg", "icons/icon-180.png", "manifest.webmanifest",

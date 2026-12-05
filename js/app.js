@@ -7,7 +7,13 @@ const audio = $("audio");
 const ms = "mediaSession" in navigator ? navigator.mediaSession : null;
 const STATIONS = ["TikTok", "Identify", "Find", "Match", "Ready"];
 const ACTIVE = new Set(["waiting", "queued", "working", "saving"]);
-const DEFAULTS = { helperUrl: "", capMB: 500, repeat: "one" };
+const DEFAULTS = { helperUrl: "", capMB: 500, repeat: "one", sort: "added" };
+const SORTS = {
+  added: ["Recently added", (a, b) => b.addedAt - a.addedAt],
+  title: ["A–Z", (a, b) => a.title.localeCompare(b.title)],
+  played: ["Most played", (a, b) => (b.plays || 0) - (a.plays || 0) || b.addedAt - a.addedAt],
+};
+const motionOk = () => !matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const S = {
   tracks: [],
@@ -48,7 +54,7 @@ const fmt = (s) => (Number.isFinite(s) && s >= 0 ? `${Math.floor(s / 60)}:${Stri
 const mb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`);
 const bytesOf = (t) => (t.clipBytes || 0) + (t.fullBytes || 0) + (t.coverBytes || 0);
 const current = () => S.tracks.find((t) => t.id === S.currentId);
-const sorted = () => [...S.tracks].sort((a, b) => b.addedAt - a.addedAt);
+const sorted = () => [...S.tracks].sort((SORTS[S.settings.sort] || SORTS.added)[1]);
 // Two kinds of PC work: saving the clip (automatic on share) and making the full song (only when asked).
 const isMaking = (t) => ACTIVE.has(t.status) && t.want === "full";
 const isSaving = (t) => ACTIVE.has(t.status) && t.want !== "full";
@@ -102,10 +108,16 @@ function artEl(t, cls) {
   const [a1, a2] = t.aura || auraFromId(t.id);
   const el = h("span", { class: `art ${cls}`, style: `--a1:${a1};--a2:${a2}`, "aria-hidden": "true" });
   if (t.hasCover) {
-    blobUrl(t, "cover").then((u) => u && el.replaceChildren(h("img", { src: u, alt: "", width: 480, height: 480, decoding: "async" })));
+    el.ready = blobUrl(t, "cover").then((u) => {
+      if (!u) return;
+      const img = h("img", { src: u, alt: "", width: 480, height: 480 });
+      el.replaceChildren(img);
+      return img.decode().catch(() => {});
+    });
   } else {
     el.append(h("span", { class: "art-glyph" }, icon("note")));
   }
+  el.ready ??= Promise.resolve();
   return el;
 }
 
@@ -120,10 +132,9 @@ function applyAura(t) {
 function badge(t) {
   if (t.status === "failed") return ["err", t.want === "full" ? "Couldn't make" : "Couldn't save"];
   if (ACTIVE.has(t.status) && t.status === "waiting" && S.pc !== "on") return ["wait", "Waiting for PC"];
-  if (isMaking(t)) return ["made", "Making"];
   if (isSaving(t)) return ["wait", "Saving"];
-  if (t.hasFull) return t.kind === "recreated" ? ["made", "Recreated"] : ["full", "Full song"];
-  return ["", "Clip"];
+  if (t.hasFull) return t.kind === "recreated" ? ["full", "Recreated"] : ["full", "Full"];
+  return ["clip", "Clip"];
 }
 
 /** Label for the Find full song button, or null when there's nothing to find. */
@@ -166,37 +177,61 @@ function visible() {
   });
 }
 
+function trackSub(t, isCur) {
+  if (isMaking(t)) {
+    return h("span", { class: "track-sub making-sub" },
+      h("span", { class: "row-progress", style: `--p:${Math.max(0.08, stepOf(t) / 4)}`, "aria-hidden": "true" }),
+      h("span", {}, stepText(t)));
+  }
+  const [cls, word] = badge(t);
+  const len = t.hasFull && t.fullDuration ? t.fullDuration : t.clipDuration;
+  return h("span", { class: "track-sub" },
+    isCur ? h("span", { class: "eq", "aria-hidden": "true" }, h("i"), h("i"), h("i")) : null,
+    h("span", { class: `tag ${cls}` }, word),
+    h("span", { class: "sub-text" }, [t.artist, len ? fmt(len) : ""].filter(Boolean).join(" · ")));
+}
+
 function renderLibrary() {
   const list = visible();
   const playing = !audio.paused;
   $("tracks").replaceChildren(...list.map((t) => {
-    const [cls, word] = badge(t);
     const isCur = t.id === S.currentId;
-    const len = t.hasFull && t.fullDuration ? t.fullDuration : t.clipDuration;
+    const art = artEl(t, "art-row");
     return h("li", { class: `track${isCur && !playing ? " paused" : ""}`, "aria-current": isCur ? "true" : null },
-      artEl(t, "art-row"),
-      h("span", { class: "track-text" },
-        h("span", { class: "track-title" }, t.title),
-        h("span", { class: "track-sub" },
-          isCur ? h("span", { class: "eq", "aria-hidden": "true" }, h("i"), h("i"), h("i")) : null,
-          h("span", { class: `badge ${cls}` }, word),
-          h("span", {}, [t.artist, len ? fmt(len) : ""].filter(Boolean).join(" · ")))),
-      h("button", { class: "track-open", type: "button", "aria-label": `Play ${t.title}`, onclick: () => playTrack(t.id, { open: true }) }),
+      art,
+      h("span", { class: "track-text" }, h("span", { class: "track-title" }, t.title), trackSub(t, isCur)),
+      h("button", { class: "track-open", type: "button", "aria-label": `Play ${t.title}`, onclick: () => openTrack(t, art) }),
       h("button", { class: "icon-btn", type: "button", "aria-label": `Options for ${t.title}`, onclick: () => trackMenu(t) }, icon("more")));
   }));
 
-  const making = S.filter === "all" || S.filter === "making" ? sorted().filter(isMaking) : [];
-  $("making").hidden = !making.length;
-  $("making").replaceChildren(...making.map((t) =>
-    h("div", { class: "make-card" }, artEl(t, "art-sm"),
-      h("div", {},
-        h("div", { class: "make-title" }, t.title),
-        h("div", { class: "make-step" }, stepText(t)),
-        makingLine(t, false)))));
+  // "Jump back in": the songs you played last, as big covers
+  const browsing = S.filter === "all" && !S.query.trim();
+  const recent = [...S.tracks].filter((t) => t.lastPlayed).sort((a, b) => b.lastPlayed - a.lastPlayed).slice(0, 8);
+  $("shelf").hidden = !(browsing && recent.length >= 3);
+  if (!$("shelf").hidden) {
+    $("shelfRow").replaceChildren(...recent.map((t) => {
+      const art = artEl(t, "art-tile");
+      const isCur = t.id === S.currentId;
+      return h("button", { class: `tile${isCur ? " current" : ""}${isCur && !playing ? " paused" : ""}`, type: "button",
+        "aria-label": `Play ${t.title}`, onclick: () => openTrack(t, art) },
+        h("span", { class: "tile-art" }, art,
+          isCur ? h("span", { class: "tile-eq eq", "aria-hidden": "true" }, h("i"), h("i"), h("i")) : null),
+        h("span", { class: "tile-title" }, t.title),
+        h("span", { class: "tile-sub" }, t.artist || ""));
+    }));
+  }
 
+  $("secHead").hidden = !S.tracks.length;
+  $("count").textContent = list.length === S.tracks.length ? String(S.tracks.length) : `${list.length} of ${S.tracks.length}`;
+  $("sortText").textContent = (SORTS[S.settings.sort] || SORTS.added)[0];
+  const counts = { all: S.tracks.length, full: S.tracks.filter((t) => t.hasFull).length,
+    clip: S.tracks.filter((t) => !t.hasFull && !isMaking(t)).length, making: S.tracks.filter(isMaking).length };
+  document.querySelectorAll(".chip").forEach((c) => {
+    c.setAttribute("aria-pressed", String(c.dataset.filter === S.filter));
+    c.dataset.count = counts[c.dataset.filter] || "";
+  });
   $("empty").hidden = S.tracks.length > 0;
   $("noResults").hidden = !(S.tracks.length && !list.length);
-  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.filter === S.filter)));
 }
 
 function renderPc() {
@@ -235,8 +270,10 @@ function jump(t) {
 }
 
 async function sourceFor(t, ver) {
-  if (ver === "full" && t.hasFull) return { url: await blobUrl(t, "full"), ver: "full" };
-  if (t.hasClip) return { url: await blobUrl(t, "clip"), ver: "clip" };
+  const full = ver === "full" && t.hasFull && (await blobUrl(t, "full"));
+  if (full) return { url: full, ver: "full" };
+  const clip = t.hasClip && (await blobUrl(t, "clip"));
+  if (clip) return { url: clip, ver: "clip" };
   if (t.streamUrl && Date.now() < (t.streamExpires || 0)) return { url: t.streamUrl, ver: "clip" };
   return null;
 }
@@ -249,7 +286,7 @@ async function artworkFor(t) {
   return [{ src: data, sizes: "480x480", type: blob.type || "image/jpeg" }];
 }
 
-async function playTrack(id, { ver, at = 0, autoplay = true, open = false } = {}) {
+async function playTrack(id, { ver, at = 0, autoplay = true, open = false, from = null } = {}) {
   const t = S.tracks.find((x) => x.id === id);
   if (!t) return;
   const want = ver || (t.hasFull && t.prefer !== "clip" ? "full" : "clip");
@@ -268,12 +305,22 @@ async function playTrack(id, { ver, at = 0, autoplay = true, open = false } = {}
   if (at > 0) audio.addEventListener("loadedmetadata", () => jump(at), { once: true });
   applyAura(t);
   if (autoplay) audio.play().catch(() => toast("Tap play to start"));
-  if (open) openNowPlaying();
+  if (open) openNowPlaying(from);
   patch(t, { lastPlayed: Date.now(), plays: (t.plays || 0) + 1 });
   if (ms) {
     ms.metadata = new MediaMetadata({ title: t.title, artist: t.artist || "", album: t.label || "Musify", artwork: await artworkFor(t) });
   }
   renderAll();
+}
+
+/** Tapping a song: the one already loaded keeps its place (and resumes if paused); any other starts fresh. */
+function openTrack(t, from) {
+  if (t.id === S.currentId && audio.src) {
+    if (audio.paused) audio.play().catch(() => {});
+    openNowPlaying(from);
+    return;
+  }
+  playTrack(t.id, { open: true, from });
 }
 
 function togglePlay() {
@@ -314,6 +361,7 @@ function renderPlayState() {
     b.replaceChildren(icon(playing ? "pause" : "play"));
   }
   $("np").classList.toggle("playing", playing);
+  document.body.classList.toggle("is-playing", playing);
   document.querySelectorAll(".track[aria-current]").forEach((el) => el.classList.toggle("paused", !playing));
   if (ms) ms.playbackState = playing ? "playing" : "paused";
 }
@@ -338,6 +386,8 @@ function renderNowPlaying() {
   if (!t) return;
   $("npArt").replaceWith(Object.assign(artEl(t, "art-xl"), { id: "npArt" }));
   $("npTitle").textContent = t.title;
+  $("npTitle").classList.toggle("long", t.title.length > 38);
+  $("npTitle").title = t.title;
   $("npArtist").textContent = t.artist || "";
   // full song present: version switch; being made: the line of stations; otherwise: Find full song
   const vers = $("versions");
@@ -355,7 +405,8 @@ function renderNowPlaying() {
     $("npMaking").replaceWith(Object.assign(makingLine(t, true), { id: "npMaking" }));
     $("findStep").textContent = stepText(t);
   }
-  $("editLine").textContent = S.ver === "full" ? t.label || "Full song" : "The original TikTok sound";
+  $("editLine").textContent = S.ver === "full" ? t.label || "Full song" : "Original TikTok sound";
+  $("editLine").classList.toggle("is-clip", S.ver !== "full");
 
   const rep = S.settings.repeat === "one";
   $("repeat").setAttribute("aria-pressed", String(rep));
@@ -389,23 +440,55 @@ function renderNowPlaying() {
 }
 
 let lastFocus;
-function openNowPlaying() {
+// The cover grows out of the row you tapped into the big art (View Transitions where the browser has them).
+const canMorph = () => typeof document.startViewTransition === "function" && motionOk();
+
+function morph(update, from, toId) {
+  const np = $("np");
+  np.classList.add("morphing");
+  if (from) from.style.viewTransitionName = "np-cover";
+  const vt = document.startViewTransition(async () => {
+    if (from) from.style.viewTransitionName = "";
+    await update();
+    const to = toId && $(toId);
+    if (to) to.style.viewTransitionName = "np-cover";
+  });
+  vt.finished.finally(() => {
+    np.classList.remove("morphing");
+    document.querySelectorAll("[style*='view-transition-name']").forEach((el) => (el.style.viewTransitionName = ""));
+  });
+}
+
+function openNowPlaying(from) {
   if (!current()) return;
   const np = $("np");
   if (!np.hidden) return;
   lastFocus = document.activeElement;
-  np.classList.remove("closing");
-  np.hidden = false;
-  np.querySelector(".np-scroll").scrollTop = 0;
-  renderNowPlaying();
-  $("npClose").focus({ preventScroll: true });
+  const show = async () => {
+    np.classList.remove("closing");
+    np.hidden = false;
+    np.querySelector(".np-scroll").scrollTop = 0;
+    renderNowPlaying();
+    $("npClose").focus({ preventScroll: true });
+    await $("npArt").ready;
+  };
+  if (from && from.isConnected && canMorph()) morph(show, from, "npArt");
+  else show();
 }
 
 function closeNowPlaying() {
   const np = $("np");
   if (np.hidden) return;
+  const back = () => { np.hidden = true; np.classList.remove("closing"); lastFocus?.focus?.({ preventScroll: true }); };
+  const row = document.querySelector(".track[aria-current] .art") || document.querySelector(".tile.current .art");
+  const rowVisible = row && row.getBoundingClientRect().bottom > 0 && row.getBoundingClientRect().top < innerHeight;
+  if (rowVisible && canMorph()) {
+    $("npArt").style.viewTransitionName = "np-cover";
+    morph(() => { $("npArt").style.viewTransitionName = ""; back(); row.style.viewTransitionName = "np-cover"; }, null, null);
+    return;
+  }
   np.classList.add("closing");
-  setTimeout(() => { np.hidden = true; np.classList.remove("closing"); lastFocus?.focus?.({ preventScroll: true }); }, 280);
+  setTimeout(back, 280);
 }
 
 // swipe down from the top of now playing to close it
@@ -453,7 +536,7 @@ function trackMenu(t) {
   const items = [];
   items.push(isCur && !audio.paused
     ? { label: "Pause", icon: "pause", run: () => audio.pause() }
-    : { label: "Play", icon: "play", run: () => playTrack(t.id) });
+    : { label: "Play", icon: "play", run: () => (isCur && audio.src ? audio.play().catch(() => {}) : playTrack(t.id)) });
   if (t.hasFull && (t.hasClip || t.streamUrl)) {
     const other = isCur && S.ver === "full" ? "clip" : "full";
     items.push({ label: other === "full" ? "Play full song" : "Play TikTok clip", icon: "note",
@@ -579,7 +662,7 @@ async function collect(base, t, job) {
   await patch(t, { ...meta, status: "saving", step: 4 });
   renderAll();
   for (const kind of ["cover", "clip", "full"]) {
-    if (!job.files?.[kind] || (kind === "clip" && t.hasClip)) continue;
+    if (!job.files?.[kind]) continue; // a newer clip from the PC replaces the old one
     const blob = await PC.file(base, t.id, kind);
     await DB.putBlob(`${t.id}:${kind}`, blob);
     dropUrl(t, kind);
@@ -740,7 +823,15 @@ function wire() {
   $("restore").addEventListener("click", restoreFromPc);
 
   $("findFull").addEventListener("click", () => current() && findFull(current()));
-  $("miniOpen").addEventListener("click", openNowPlaying);
+  $("miniOpen").addEventListener("click", () => openNowPlaying($("miniArt")));
+  $("sort").addEventListener("click", async () => {
+    const keys = Object.keys(SORTS);
+    S.settings.sort = keys[(keys.indexOf(S.settings.sort) + 1) % keys.length];
+    await DB.setKV("settings", S.settings);
+    renderLibrary();
+  });
+  const top = document.querySelector(".top");
+  addEventListener("scroll", () => top.classList.toggle("scrolled", scrollY > 6), { passive: true });
   $("miniPlay").addEventListener("click", togglePlay);
   $("npClose").addEventListener("click", closeNowPlaying);
   $("npMore").addEventListener("click", () => current() && trackMenu(current()));

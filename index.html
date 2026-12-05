@@ -39,7 +39,7 @@
 
 <main class="library" id="library" aria-labelledby="brand">
   <header class="top">
-    <h1 class="brand" id="brand" translate="no">Musify</h1>
+    <h1 class="brand" id="brand" translate="no"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Musify</h1>
     <button class="pc-pill" id="pcPill" type="button" aria-label="PC connection">
       <span class="pc-dot" aria-hidden="true"></span><span id="pcText">PC not set up</span>
     </button>
@@ -58,8 +58,15 @@
     <button class="chip" type="button" data-filter="making" aria-pressed="false">Being made</button>
   </nav>
 
-  <section id="making" class="making" aria-label="Songs being made" hidden></section>
-  <ol class="tracks" id="tracks" aria-label="Your songs"></ol>
+  <section class="shelf" id="shelf" aria-labelledby="shelfTitle" hidden>
+    <h2 class="sec-title" id="shelfTitle">Jump back in</h2>
+    <div class="shelf-row" id="shelfRow"></div>
+  </section>
+  <div class="sec-head" id="secHead" hidden>
+    <h2 class="sec-title" id="songsTitle">Your songs <span class="count" id="count"></span></h2>
+    <button class="sort" id="sort" type="button" aria-label="Change sort order"><span id="sortText">Recently added</span><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+  </div>
+  <ol class="tracks" id="tracks" aria-labelledby="songsTitle"></ol>
 
   <section class="empty" id="empty" hidden>
     <h2>Your first song is one share away</h2>
@@ -67,7 +74,7 @@
       <span class="art art-row"><span class="art-glyph"><svg><use href="#i-note"/></svg></span></span>
       <span class="track-text">
         <span class="track-title">Any TikTok sound</span>
-        <span class="track-sub"><span class="badge made">Recreated</span><span>0.89× · reverb · 3:41</span></span>
+        <span class="track-sub"><span class="tag">Recreated</span><span>0.89× · reverb · 3:41</span></span>
       </span>
     </div>
     <ol class="steps">
@@ -119,7 +126,7 @@
       <button type="button" role="radio" data-ver="clip" aria-checked="false">TikTok clip</button>
       <button type="button" role="radio" data-ver="full" aria-checked="true">Full song</button>
     </div>
-    <p class="edit-line" id="editLine"></p>
+    <p class="edit-pill" id="editLine"></p>
 
     <div class="scrub" id="scrub">
       <input id="seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="Position">

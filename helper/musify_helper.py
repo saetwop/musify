@@ -8,6 +8,7 @@ Only a small recipe list (data/library.json) stays on the PC so cleared songs ca
     python musify_helper.py --selftest run the offline self-checks
 """
 import asyncio
+import http.cookiejar
 import json
 import logging
 import math
@@ -248,14 +249,21 @@ def find_item(o):
 
 
 def resolve_tiktok(url):
-    html = http_get(url).decode("utf-8", "replace")
+    # one cookie session per post: TikTok's video links only work with the cookies its page sets
+    session = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    session.addheaders = [("User-Agent", UA), ("Accept-Language", "en-US,en;q=0.9")]
+    html = session.open(url, timeout=25).read().decode("utf-8", "replace")
     m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
     item = find_item(json.loads(m.group(1))) if m else None
     if not item or not item["music"].get("playUrl"):
         raise Fail("TikTok didn't send this sound. The post may be private or removed.")
     music, video = item["music"], item.get("video") or {}
+    videos = [video.get("playAddr"), video.get("downloadAddr")]
+    videos += [((b.get("PlayAddr") or {}).get("UrlList") or [None])[0] for b in video.get("bitrateInfo") or []]
     return {
         "audio": music["playUrl"],
+        "videos": [v for v in videos if v],
+        "session": session,
         "desc": item.get("desc", ""),
         "musicTitle": music.get("title", ""),
         "musicAuthor": music.get("authorName", ""),
@@ -263,6 +271,44 @@ def resolve_tiktok(url):
         "creator": (item.get("author") or {}).get("uniqueId", ""),
         "covers": [video.get("cover"), video.get("originCover"), music.get("coverLarge")],
     }
+
+
+def download_clip(url, info, out):
+    """The video's own soundtrack, exactly what plays in TikTok. A post's "sound" can be a different
+    recording (a creator's layers or edits may exist only in the video), so it is only the last resort,
+    for posts without a video such as photo slideshows."""
+    video = out.with_name("video.mp4")
+
+    def from_page():  # the video links in TikTok's page, fetched with that page's cookies
+        for link in info["videos"]:
+            try:
+                video.write_bytes(info["session"].open(
+                    urllib.request.Request(link, headers={"Referer": "https://www.tiktok.com/"}), timeout=60).read())
+                return True
+            except Exception as e:
+                log("  video link failed:", e)
+        return False
+
+    def from_ytdlp():
+        try:
+            yt_dlp("-q", "-f", "best*[vcodec!=none][acodec!=none]/best", "-o", str(video), url, timeout=180)
+            return video.exists()
+        except Exception as e:
+            log("  yt-dlp video failed:", str(e)[:120])
+            return False
+
+    for get in (from_page, from_ytdlp):
+        if get():
+            try:
+                run([FFMPEG, "-v", "error", "-y", "-i", str(video), "-vn", "-c:a", "libmp3lame", "-q:a", "2", str(out)])
+                if out.stat().st_size > 10_000:
+                    video.unlink(missing_ok=True)
+                    return
+            except Exception as e:
+                log("  no audio in the video:", e)
+    video.unlink(missing_ok=True)
+    log("  using the post's sound instead of the video's audio")
+    out.write_bytes(http_get(info["audio"]))
 
 
 def shazam(path):
@@ -582,7 +628,7 @@ def process(tid, mode):
         info = resolve_tiktok(rec["tiktokUrl"])
         clip = work / "clip.mp3"
         if not clip.exists():
-            clip.write_bytes(http_get(info["audio"]))
+            download_clip(rec["tiktokUrl"], info, clip)
         clip_audio = load_audio(clip)
         clip_rms = float(np.sqrt((load_audio(clip, SR, 2) ** 2).mean())) or 0.1
         meta = {"clipDuration": round(len(clip_audio) / ASR, 2), "creator": info["creator"]}
