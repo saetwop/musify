@@ -1206,13 +1206,17 @@ function wire() {
   window.addEventListener("hashchange", handleLink);
 
   if (ms) {
-    // Seek handlers (and no next/previous-track ones) make iOS show ±10 s buttons on the lock screen.
+    // Track handlers give previous/next on the lock screen and Control Centre, and AirPods double-click (next)
+    // and triple-click (previous); one click is play/pause. iOS shows track OR ±10 s buttons, not both, so the
+    // seek ones are cleared. seekto keeps the lock-screen slider draggable.
     const handlers = {
       play: () => audio.play(),
       pause: () => audio.pause(),
-      seekbackward: (e) => jump(audio.currentTime - (e.seekOffset || 10)),
-      seekforward: (e) => jump(audio.currentTime + (e.seekOffset || 10)),
+      previoustrack: () => (audio.currentTime > 3 ? jump(0) : step(-1)), // like the in-app button: restart, then go back
+      nexttrack: () => step(1),
       seekto: (e) => jump(e.seekTime),
+      seekbackward: null,
+      seekforward: null,
     };
     for (const [k, f] of Object.entries(handlers)) try { ms.setActionHandler(k, f); } catch {}
   }
