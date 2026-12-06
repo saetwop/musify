@@ -1406,345 +1406,446 @@ def extract_clip_residual(clip_st, dry_st, sr=SR):
     return {"kind": "accomp", "audio": highpass_stereo(res, sr=sr, fc=160.0).astype(np.float32)}
 
 
-def apply_residual_artistry(full_st, orig11, residual_info, anchor_off, clip_dur, sr=SR, include_anchor=False):
-    """Apply extracted SFX bursts or instrumental accompaniment with beat-lock & vocal-pocket carving."""
-    if not residual_info:
-        return full_st, 0
-    out = full_st.astype(np.float64).copy()
-    fb = band_features(orig11)
+def estimate_beat_sec(orig11):
+    """Estimate primary beat period (seconds, 0.35..0.75 s = 80..170 BPM) via onset autocorrelation."""
+    ob = onset_curve(band_features(orig11))
     hop = 256
-    song_dur = len(orig11) / ASR
-    added = 0
-
-    if residual_info["kind"] == "sfx":
-        if include_anchor and anchor_off is not None:
-            for ev in residual_info["events"]:
-                i_anc = int(round((anchor_off + ev["tClip"]) * sr))
-                ev_a = ev["audio"]
-                n_ev = min(ev_a.shape[1], out.shape[1] - i_anc)
-                if i_anc >= 0 and n_ev > int(0.1 * sr):
-                    out[:, i_anc:i_anc + n_ev] += 0.95 * ev_a[:, :n_ev]
-        ob = onset_curve(fb)
-        n_fft = 1 << int(math.ceil(math.log2(max(2, len(ob) * 2))))
-        ob_fft = np.fft.rfft(ob, n_fft)
-        w3 = int(3.0 * ASR / hop)
-        placed_t = []
-        for ev in residual_info["events"]:
-            t_host = anchor_off + ev["tClip"]
-            ks = max(0, min(fb.shape[1] - w3, int(round((t_host - 1.0) * ASR / hop))))
-            if ks + w3 > fb.shape[1]:
-                continue
-            fa = fb[:, ks:ks + w3]
-            oa = onset_curve(fa)
-            cc = np.fft.irfft(ob_fft * np.conj(np.fft.rfft(oa, n_fft)), n_fft)[: len(ob) - len(oa) + 1]
-            med = float(np.median(np.abs(cc))) + 1e-9
-            min_sep = int(10.0 * ASR / hop)
-            placed = []
-            for k in np.argsort(cc)[::-1]:
-                if len(placed) >= 4:
-                    break
-                if float(cc[k]) / med < 5.5:
-                    break
-                k = int(k)
-                t_cand = k * hop / ASR + 1.0
-                if anchor_off - 2.0 <= t_cand <= anchor_off + clip_dur + 2.0 or abs(t_cand - t_host) < 6.0:
-                    continue
-                if any(abs(k - pk) < min_sep for pk in placed):
-                    continue
-                if k + w3 <= fb.shape[1] and correlation(fa, fb[:, k:k + w3]) >= 0.72:
-                    placed.append(k)
-                    placed_t.append(t_cand)
-                    i_dst = int(round(t_cand * sr))
-                    ev_a = ev["audio"]
-                    n_ev = min(ev_a.shape[1], out.shape[1] - i_dst)
-                    if i_dst >= 0 and n_ev > int(0.1 * sr):
-                        out[:, i_dst:i_dst + n_ev] += 0.85 * ev_a[:, :n_ev]
-                        added += 1
-        # Musical drop-detector fallback when fewer than 2 identical spots were found
-        if len(placed_t) < 2 and residual_info["events"] and len(orig11) > int(12 * ASR):
-            top_ev = residual_info["events"][0]["audio"]
-            w_drop = int(1.5 * ASR)
-            drop_cands = []
-            for t_d in np.arange(8.0, song_dur - 4.0, 0.5):
-                if anchor_off - 2.0 <= t_d <= anchor_off + clip_dur + 2.0:
-                    continue
-                if any(abs(t_d - pt) < 12.0 for pt in placed_t):
-                    continue
-                i_d = int(t_d * ASR)
-                pre_rms = float(np.sqrt(np.mean(orig11[max(0, i_d - w_drop):i_d] ** 2))) + 1e-9
-                post_rms = float(np.sqrt(np.mean(orig11[i_d:min(len(orig11), i_d + w_drop)] ** 2)))
-                if post_rms / pre_rms >= 1.75:
-                    drop_cands.append((post_rms / pre_rms, float(t_d)))
-            for _, t_d in sorted(drop_cands, reverse=True):
-                if len(placed_t) >= 4:
-                    break
-                if any(abs(t_d - pt) < 12.0 for pt in placed_t):
-                    continue
-                placed_t.append(t_d)
-                i_dst = int(round(t_d * sr))
-                n_ev = min(top_ev.shape[1], out.shape[1] - i_dst)
-                if i_dst >= 0 and n_ev > int(0.1 * sr):
-                    out[:, i_dst:i_dst + n_ev] += 0.80 * top_ev[:, :n_ev]
-                    added += 1
-        return out.astype(np.float32), added
-
-    if residual_info["kind"] == "accomp":
-        acc_st = residual_info["audio"]
-        n_acc = acc_st.shape[1]
-        dur_acc = n_acc / sr
-        ch = chroma_features(orig11)
-        ka = max(0, int(round(anchor_off * ASR / hop)))
-        mf = int(round(dur_acc * ASR / hop))
-        if ka + mf > min(fb.shape[1], ch.shape[1]):
-            return full_st, 0
-
-        if include_anchor and anchor_off is not None:
-            i_anc_dst = int(round(anchor_off * sr))
-            n_a = min(n_acc, out.shape[1] - i_anc_dst)
-            if i_anc_dst >= 0 and n_a > sr:
-                out[:, i_anc_dst:i_anc_dst + n_a] = _dj_blend_overlay(
-                    out[:, i_anc_dst:i_anc_dst + n_a], acc_st[:, :n_a], sr=sr,
-                    gain=1.0, fade_s=0.35, duck_db=0.0, widen=1.0, hp_fc=160.0,
-                )
-
-        # Precompute Mid vocal-band signal for vocal-clash awareness & beat-lock anchor
-        full_mid = 0.5 * (full_st[0] + full_st[1])
-        full_voc = _bandpass_mono(full_mid, sr, 300.0, 3000.0)
-        acc_mid = 0.5 * (acc_st[0] + acc_st[1])
-        ov_vr = float(np.sqrt(np.mean(_bandpass_mono(acc_mid, sr, 300.0, 3000.0) ** 2))) / (float(np.sqrt(np.mean(acc_mid ** 2))) + 1e-9)
-        i_anc = max(0, int(round(anchor_off * sr)))
-        orig_anc = full_mid[i_anc:min(len(full_mid), i_anc + min(4 * sr, n_acc))]
-
-        def _host_vr(t_sec, d_sec):
-            s = max(0, int(t_sec * sr))
-            e = min(len(full_mid), s + int(d_sec * sr))
-            if e - s < sr:
-                return 0.40
-            return float(np.sqrt(np.mean(full_voc[s:e] ** 2))) / (float(np.sqrt(np.mean(full_mid[s:e] ** 2))) + 1e-9)
-
-        def _search_and_blend(ov_chunk, ka_c, mf_c, min_q, min_mean, min_t, max_spots, chosen_t):
-            nonlocal added
-            n_ov = ov_chunk.shape[1]
-            dur_c = n_ov / sr
-            fa, ca = fb[:, ka_c:ka_c + mf_c], ch[:, ka_c:ka_c + mf_c]
-            ob = onset_curve(fb)
-            oa = onset_curve(fa)
-            n_fft = 1 << int(math.ceil(math.log2(max(2, len(ob) * 2))))
-            cc = np.fft.irfft(np.fft.rfft(ob, n_fft) * np.conj(np.fft.rfft(oa, n_fft)), n_fft)[: len(ob) - len(oa) + 1]
-            med = float(np.median(np.abs(cc))) + 1e-9
-            anch_rms = float(np.sqrt(np.mean(orig11[int(anchor_off * ASR): min(len(orig11), int((anchor_off + dur_c) * ASR))] ** 2))) + 1e-9
-            q_len = max(1, mf_c // 4)
-            cands = []
-            for k in np.argsort(cc)[::-1]:
-                if len(cands) >= 24:
-                    break
-                if float(cc[k]) / med < 5.0:
-                    break
-                k = int(k)
-                t = k * hop / ASR
-                if t < min_t or t + dur_c > song_dur - 1.5:
-                    continue
-                if not (t + dur_c + 2.0 <= anchor_off or t >= anchor_off + clip_dur + 2.0):
-                    continue
-                if k + mf_c > min(fb.shape[1], ch.shape[1]):
-                    continue
-                cdst = ch[:, k:k + mf_c]
-                q_ch = [float(np.mean(np.sum(ca[:, i * q_len:(i + 1) * q_len] * cdst[:, i * q_len:(i + 1) * q_len], axis=0))) for i in range(4)]
-                mean_ch = float(np.mean(q_ch))
-                host_rms = float(np.sqrt(np.mean(orig11[int(t * ASR): min(len(orig11), int((t + dur_c) * ASR))] ** 2)))
-                if min(q_ch) >= min_q and mean_ch >= min_mean and host_rms / anch_rms >= 0.45:
-                    hvr = _host_vr(t, dur_c)
-                    clash_pen = 0.35 * max(0.0, hvr - 0.25) if ov_vr >= 0.35 else 0.0
-                    cands.append((mean_ch - clash_pen, t, hvr))
-            for _, t, hvr in sorted(cands, reverse=True):
-                if len(chosen_t) >= max_spots:
-                    break
-                if any(abs(t - pt) < dur_c + 6.0 for pt in chosen_t):
-                    continue
-                i_dst = int(round(t * sr))
-                if len(orig_anc) >= sr:
-                    idx_lk, wc_lk = fine_lag(orig_anc[:min(2 * sr, len(orig_anc))], full_mid, i_dst,
-                                             sr=sr, win_s=min(2.0, len(orig_anc) / sr), search_ms=140)
-                    if wc_lk > 0.15 and 0 <= idx_lk < out.shape[1] - sr:
-                        i_dst = idx_lk
-                n_seg = min(n_ov, out.shape[1] - i_dst)
-                if n_seg > sr:
-                    chosen_t.append(t)
-                    g_dj = 0.90 if hvr < 0.32 else (0.78 if hvr < 0.45 else 0.68)
-                    out[:, i_dst:i_dst + n_seg] = _dj_blend_overlay(
-                        out[:, i_dst:i_dst + n_seg], ov_chunk[:, :n_seg], sr=sr,
-                        gain=g_dj, fade_s=1.2, duck_db=5.8, widen=1.18, hp_fc=200.0,
-                    )
-                    added += 1
-
-        chosen_t = []
-        _search_and_blend(acc_st, ka, mf, 0.74, 0.78, 18.0, 3, chosen_t)
-
-        # Phrase-level fallback: extract the cleanest tonal phrase if full-clip span placed < 2 spots
-        if len(chosen_t) < 2 and dur_acc >= 8.0:
-            phrase_dur = min(7.0, dur_acc * 0.5)
-            n_phr = int(round(phrase_dur * sr))
-            mf_p = max(4, int(round(phrase_dur * ASR / hop)))
-            ch_res = chroma_features(acc_mid[::max(1, int(round(sr / ASR)))])
-            best_p = (0.0, 0)
-            for t_p in np.arange(0.0, max(0.1, dur_acc - phrase_dur) + 0.01, 1.0):
-                i_p = int(round(t_p * sr))
-                kp = int(round(t_p * ASR / hop))
-                if i_p + n_phr <= n_acc and kp + mf_p <= ch_res.shape[1]:
-                    sc_p = float(np.mean(np.max(ch_res[:, kp:kp + mf_p], axis=0))) * float(np.sqrt(np.mean(acc_mid[i_p:i_p + n_phr] ** 2)))
-                    if sc_p > best_p[0]:
-                        best_p = (sc_p, i_p)
-            i_p = best_p[1]
-            ka_p = ka + int(round((i_p / sr) * ASR / hop))
-            if ka_p + mf_p <= min(fb.shape[1], ch.shape[1]):
-                _search_and_blend(acc_st[:, i_p:i_p + n_phr], ka_p, mf_p, 0.72, 0.78, 10.0, 4, chosen_t)
-
-        return out.astype(np.float32), added
-    return full_st, 0
+    n = len(ob)
+    if n < 64:
+        return 0.5
+    nfft = 1 << int(math.ceil(math.log2(n * 2)))
+    ac = np.fft.irfft(np.abs(np.fft.rfft(ob, nfft)) ** 2, nfft)[:n]
+    lo = max(1, int(0.35 * ASR / hop))
+    hi = min(n - 1, int(0.75 * ASR / hop))
+    if hi <= lo:
+        return 0.5
+    return float((lo + int(np.argmax(ac[lo:hi]))) * hop / ASR)
 
 
-def find_dj_layer_pairs(full_st, orig11, sr=SR, dur_m=12.0, max_pairs=4, skip_range=None):
-    """Discover genuinely harmonious, beat-locked, low-vocal-clash Verse×Chorus layer pairs."""
-    fb = band_features(orig11)
-    ch = chroma_features(orig11)
-    ob = onset_curve(fb)
-    hop = 256
-    song_dur = len(orig11) / ASR
-    if song_dur < 45.0:
-        return []
-    mf = int(round(dur_m * ASR / hop))
-    n_fr = min(fb.shape[1], ch.shape[1])
-    if n_fr < mf + 40:
-        return []
-    n_fft = 1 << int(math.ceil(math.log2(max(2, len(ob) * 2))))
-    ob_fft = np.fft.rfft(ob, n_fft)
+def dj_club_master(x_st, sr=SR, sub_db=2.4, air_db=1.2, width=1.24, punch_db=2.2):
+    """Club-grade master polish: tight mono sub-bass (<150 Hz), crisp air, wider stereo stage, and bus glue."""
+    n = x_st.shape[1]
+    if n <= 0:
+        return x_st
+    out = x_st.astype(np.float64).copy()
+    in_rms = float(np.sqrt(np.mean(out ** 2))) or 1.0
+    nfft = 1 << int(math.ceil(math.log2(max(2, n))))
+    f = np.fft.rfftfreq(nfft, 1.0 / sr)
+    g_sub = 10.0 ** (sub_db / 20.0)
+    g_air = 10.0 ** (air_db / 20.0)
+    h_sub = 1.0 + (g_sub - 1.0) * (1.0 / (1.0 + (f / 115.0) ** 4)) * (f ** 2 / (f ** 2 + 28.0 ** 2))
+    h_air = 1.0 + (g_air - 1.0) * ((f / 7500.0) ** 2 / (1.0 + (f / 7500.0) ** 2)) * (1.0 / (1.0 + (f / 17000.0) ** 4))
+    h_eq = h_sub * h_air
+    for c in range(2):
+        out[c] = np.fft.irfft(np.fft.rfft(out[c], nfft) * h_eq, nfft)[:n]
+    hi = highpass_stereo(out, sr=sr, fc=150.0)
+    lo = out - hi
+    lm = 0.5 * (lo[0] + lo[1])
+    lo_mono = np.stack([lm, lm])
+    hm, hs = 0.5 * (hi[0] + hi[1]), 0.5 * (hi[0] - hi[1])
+    out = lo_mono + np.stack([hm + width * hs, hm - width * hs])
+    out = apply_master_character(out.astype(np.float32), {"width": 1.0, "punchDb": punch_db}, sr=sr).astype(np.float64)
+    out_rms = float(np.sqrt(np.mean(out ** 2))) or 1.0
+    return (out * (in_rms / out_rms)).astype(np.float32)
 
-    full_mid = 0.5 * (full_st[0] + full_st[1])
-    full_voc = _bandpass_mono(full_mid, sr, 300.0, 3000.0)
 
-    def sec_stats(t_s):
-        i0 = max(0, int(t_s * sr))
-        i1 = min(len(full_mid), i0 + int(dur_m * sr))
-        if i1 - i0 < sr:
-            return 0.0, 0.5
-        rms = float(np.sqrt(np.mean(full_mid[i0:i1] ** 2)))
-        vr = float(np.sqrt(np.mean(full_voc[i0:i1] ** 2))) / (rms + 1e-9)
-        return rms, vr
-
-    step_s = max(6.0, min(12.0, song_dur / 24.0))
-    src_cands = []
-    for t_src in np.arange(14.0, song_dur - dur_m - 6.0, step_s):
-        ks = int(round(float(t_src) * ASR / hop))
-        if ks + mf > n_fr:
+def add_pingpong_throw(x_st, ov_tail, end_idx, beat_s, sr=SR):
+    """Throw 3 tempo-synced stereo ping-pong dub echoes off the end of an overlay phrase."""
+    n_t = ov_tail.shape[1]
+    if n_t < int(0.3 * sr):
+        return
+    m = _bandpass_mono(ov_tail.mean(0), sr, 350.0, 4200.0)
+    fade = min(int(0.15 * sr), n_t // 3)
+    if fade > 4:
+        m[:fade] *= np.linspace(0.0, 1.0, fade)
+        m[-fade:] *= np.linspace(1.0, 0.0, fade)
+    d_samp = int(round(beat_s * sr))
+    for k, (g, pan_l, pan_r, fc_hi) in enumerate([
+        (0.46, 0.85, 0.25, 3400.0),
+        (0.28, 0.25, 0.85, 2300.0),
+        (0.15, 0.80, 0.30, 1600.0),
+    ], start=1):
+        i_d = end_idx - n_t + k * d_samp
+        if i_d < 0 or i_d + n_t > x_st.shape[1]:
             continue
-        rms, vr = sec_stats(float(t_src))
-        tonal = float(np.mean(np.max(ch[:, ks:ks + mf], axis=0)))
-        src_cands.append((rms * tonal, float(t_src), rms, vr))
-    if not src_cands:
-        return []
-    med_rms = float(np.median([x[2] for x in src_cands])) + 1e-9
-    src_cands.sort(reverse=True)
-    top_srcs = []
-    for sc, ts, rms, vr in src_cands:
-        if rms < 0.85 * med_rms:
-            continue
-        if all(abs(ts - x[1]) >= dur_m * 0.8 for x in top_srcs):
-            top_srcs.append((sc, ts, rms, vr))
-        if len(top_srcs) >= 8:
-            break
+        rep = _bandpass_mono(m, sr, 350.0, fc_hi) * g
+        x_st[0, i_d:i_d + n_t] += (rep * pan_l).astype(np.float32)
+        x_st[1, i_d:i_d + n_t] += (rep * pan_r).astype(np.float32)
 
-    q_len = max(1, mf // 4)
-    min_sep = int(6.0 * ASR / hop)
-    raw_pairs = []
-    for _, src_t, src_rms, src_vr in top_srcs:
-        ks = int(round(src_t * ASR / hop))
-        fa, ca = fb[:, ks:ks + mf], ch[:, ks:ks + mf]
-        oa = onset_curve(fa)
-        cc = np.fft.irfft(ob_fft * np.conj(np.fft.rfft(oa, n_fft)), n_fft)[:len(ob) - len(oa) + 1]
-        med = float(np.median(np.abs(cc))) + 1e-9
-        seen_k = []
-        for k in np.argsort(cc)[::-1]:
-            if len(seen_k) >= 16:
-                break
-            conf = float(cc[k]) / med
-            if conf < 6.5:
-                break
-            k = int(k)
-            if any(abs(k - pk) < min_sep for pk in seen_k):
-                continue
-            if k + mf > n_fr:
-                continue
-            dst_t = k * hop / ASR
-            if dst_t < 10.0 or dst_t + dur_m > song_dur - 2.0:
-                continue
-            if abs(dst_t - src_t) < dur_m + 6.0:
-                continue
-            if skip_range and not (dst_t + dur_m <= skip_range[0] or dst_t >= skip_range[1]):
-                continue
-            seen_k.append(k)
-            fdst, cdst = fb[:, k:k + mf], ch[:, k:k + mf]
-            b_corr = correlation(fa, fdst)
-            if not (0.28 <= b_corr <= 0.72):
-                continue
-            bass_c = correlation(fa[:6], fdst[:6])
-            c_cos = float(np.mean(np.sum(ca * cdst, axis=0)))
-            q_ch = [float(np.mean(np.sum(ca[:, i * q_len:(i + 1) * q_len] * cdst[:, i * q_len:(i + 1) * q_len], axis=0))) for i in range(4)]
-            q_ba = [correlation(fa[:6, i * q_len:(i + 1) * q_len], fdst[:6, i * q_len:(i + 1) * q_len]) for i in range(4)]
-            min_ch, min_ba = min(q_ch), min(q_ba)
-            if min_ch < 0.78 or c_cos < 0.83 or min_ba < 0.35 or bass_c < 0.48:
-                continue
-            dst_rms, dst_vr = sec_stats(dst_t)
-            if dst_rms < 0.50 * med_rms:
-                continue
-            clash_pen = 0.40 * max(0.0, dst_vr - 0.30)
-            nov = 1.0 - abs(b_corr - 0.50) / 0.25
-            i_src = int(round(src_t * sr))
-            i_dst = int(round(dst_t * sr))
-            idx_lk, wc = fine_lag(full_mid[i_src:i_src + min(2 * sr, len(full_mid) - i_src)], full_mid, i_dst,
-                                  sr=sr, win_s=2.0, search_ms=100)
-            if wc < 0.14:
-                continue
-            score = 0.40 * min_ch + 0.25 * c_cos + 0.20 * bass_c + 0.15 * nov - clash_pen
-            if score >= 0.72:
-                raw_pairs.append({
-                    "score": round(score, 4), "t": round(idx_lk / sr, 3), "srcT": round(src_t, 3),
-                    "dur": dur_m, "dst_vr": round(dst_vr, 3),
-                })
 
+# ---------------------------------------------------------------- DJ mix: vocals layered on the song's own sections
+# A layer is only ever the vocal stem (no drums or bass, so the beat never changes), from a part of the song whose chords
+# match the host section beat for beat, sample-locked on a steady beat grid, ending exactly where the host section
+# ends, so the song's own change covers the exit. Nothing qualifies -> no DJ mix rather than a forced one.
+
+HOP = 256
+FPS = ASR / HOP
+_DEMUCS = None
+
+
+def separate_stems(x_st, sr=SR):
+    """Demucs (htdemucs) split of (2, N) 44.1 kHz audio -> {drums, bass, other, vocals}: (2, N) float32, or None."""
+    global _DEMUCS
+    try:
+        import torch
+        from demucs.apply import apply_model
+        from demucs.pretrained import get_model
+    except Exception as e:
+        log("  stem split unavailable:", e)
+        return None
+    if _DEMUCS is None:
+        _DEMUCS = get_model("htdemucs")
+        _DEMUCS.eval()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    wav = torch.from_numpy(np.ascontiguousarray(x_st, dtype=np.float32))
+    ref = wav.mean(0)
+    mu, sd = float(ref.mean()), float(ref.std()) + 1e-8
+    with torch.no_grad():
+        est = apply_model(_DEMUCS, ((wav - mu) / sd)[None], device=dev, split=True, overlap=0.25, progress=False)[0]
+    est = (est * sd + mu).cpu().numpy().astype(np.float32)
+    if dev == "cuda":
+        torch.cuda.empty_cache()
+    return {name: est[i] for i, name in enumerate(_DEMUCS.sources)}
+
+
+def track_beats(onset, period, tight=400.0):
+    """Dynamic-programming beat tracker (Ellis 2007): beat frame indices along `onset`."""
+    o = np.maximum(onset, 0.0)
+    o = o / (o.std() + 1e-9)
+    n = len(o)
+    offs = np.arange(max(1, int(round(period / 2))), int(round(2 * period)) + 1)
+    cost = -tight * np.log(offs / period) ** 2
+    score = o.copy()
+    back = np.full(n, -1)
+    for i in range(int(offs[0]), n):
+        js = i - offs
+        ok = js >= 0
+        c = score[js[ok]] + cost[ok]
+        k = int(np.argmax(c))
+        if c[k] > 0:
+            score[i] = o[i] + c[k]
+            back[i] = js[ok][k]
+    p = int(round(period))
+    i = n - 1 - p + int(np.argmax(score[n - 1 - p:]))
+    beats = []
+    while i >= 0:
+        beats.append(i)
+        i = back[i]
+    return np.array(beats[::-1], dtype=int)
+
+
+def tempo_period(onset):
+    """Beat period in frames from onset autocorrelation, with a log-normal prior around 110 BPM."""
+    o = np.maximum(onset, 0.0)
+    o = o - o.mean()
+    n = len(o)
+    nfft = 1 << int(math.ceil(math.log2(2 * n)))
+    ac = np.fft.irfft(np.abs(np.fft.rfft(o, nfft)) ** 2, nfft)[:n]
+    lo, hi = int(FPS * 60 / 145), int(FPS * 60 / 60)  # fast songs count in half-time: bars stay bar-sized
+    lags = np.arange(lo, hi)
+    bpm = 60 * FPS / lags
+    w = np.exp(-0.5 * (np.log2(bpm / 110.0) / 0.8) ** 2)
+    k = int(np.argmax(ac[lo:hi] * w))
+    # parabolic refinement for a fractional period
+    if 0 < k < len(lags) - 1:
+        a, b, c = ac[lo + k - 1], ac[lo + k], ac[lo + k + 1]
+        d = 0.5 * (a - c) / (a - 2 * b + c + 1e-12)
+        return float(lags[k] + max(-0.5, min(0.5, d)))
+    return float(lags[k])
+
+
+def steady_grid(onset, beats):
+    """Studio songs sit on a click: fit one constant-tempo grid to the rhythm itself (tempo and phase that line up
+    the most onsets). Kept only if the tracked beats agree with it (on the beat or the offbeat), so songs whose
+    tempo really moves keep their tracked beats."""
+    o = np.maximum(onset, 0.0)
+    n = len(o)
+    P0 = float(np.median(np.diff(beats)))
+    best = (-1.0, P0, 0.0)
+    for P in np.linspace(0.98 * P0, 1.02 * P0, 161):
+        k = np.arange(int((n - 1 - P) / P) + 1)
+        phis = np.arange(0.0, P, 0.5)
+        idx = np.round(phis[:, None] + k[None, :] * P).astype(int)
+        sc = o[np.minimum(idx, n - 1)].sum(1)
+        j = int(np.argmax(sc))
+        if sc[j] > best[0]:
+            best = (float(sc[j]), float(P), float(phis[j]))
+    _, P, phi = best
+    rel = ((beats - phi) / P) % 1.0
+    on_grid = np.minimum(rel, 1 - rel) < 0.15
+    off_grid = np.abs(rel - 0.5) < 0.15
+    agree = float(np.mean(on_grid | off_grid))
+    if agree < 0.8:
+        return beats, False
+    grid = phi + P * np.arange(int((n - 1 - phi) / P) + 1)
+    return np.round(grid).astype(int), True
+
+
+def beat_sync(feat, beats):
+    """Average (d, frames) features over each beat interval -> (d, n_beats - 1)."""
+    out = np.empty((feat.shape[0], len(beats) - 1))
+    for i in range(len(beats) - 1):
+        a, b = beats[i], max(beats[i] + 1, beats[i + 1])
+        out[:, i] = feat[:, a:b].mean(1)
+    return out
+
+
+def rms_frames(x11):
+    n = 1 + (len(x11) - 1024) // HOP
+    idx = np.arange(1024)[None, :] + HOP * np.arange(n)[:, None]
+    return np.sqrt((x11[idx] ** 2).mean(1))[None, :]
+
+
+def unit(v, axis=0):
+    return v / (np.linalg.norm(v, axis=axis, keepdims=True) + 1e-9)
+
+
+def analyze(full_st, stems, sr=SR):
+    """Beat grid, bar grid and per-beat features of the song and its stems."""
+    mono = lambda st: _downsample_to_asr(st.mean(0), sr)
+    drums11 = mono(stems["drums"])
+    inst11 = mono(stems["bass"] + stems["other"])
+    voc11 = mono(stems["vocals"])
+    full11 = mono(full_st)
+    on_d = onset_curve(band_features(drums11))
+    on_f = onset_curve(band_features(full11))
+    onset = np.maximum(on_d, 0) / (on_d.std() + 1e-9) + 0.5 * np.maximum(on_f, 0) / (on_f.std() + 1e-9)
+    period = tempo_period(onset)
+    beats = track_beats(onset, period)
+    n_fr = len(onset)
+    beats, steady = steady_grid(onset, beats)
+    log(f"  beat grid: {'steady' if steady else 'tracked (tempo moves)'}")
+    ch_inst = chroma_features(inst11, smooth=1)
+    ch_voc = chroma_features(voc11, smooth=1)
+    m = min(n_fr, ch_inst.shape[1], ch_voc.shape[1])
+    beats = beats[beats < m - 1]
+    f = {
+        "inst": unit(beat_sync(ch_inst[:, :m], beats)),
+        "voc": unit(beat_sync(ch_voc[:, :m], beats)),
+        "voc_e": beat_sync(rms_frames(voc11)[:, :m], beats)[0],
+        "inst_e": beat_sync(rms_frames(inst11)[:, :m], beats)[0],
+        "drum_e": beat_sync(rms_frames(drums11)[:, :m], beats)[0],
+        "full_e": beat_sync(rms_frames(full11)[:, :m], beats)[0],
+        "bands": beat_sync(band_features(full11)[:, :m], beats),
+        "kick": beat_sync(band_features(drums11, bands=8)[:2, :m], beats).sum(0),
+    }
+    nb = len(beats) - 1
+    # downbeat phase: chords change and kicks land on beat 1
+    chg = np.r_[0.0, 1.0 - np.sum(f["inst"][:, 1:] * f["inst"][:, :-1], axis=0)]
+    kz = (f["kick"] - f["kick"].mean()) / (f["kick"].std() + 1e-9)
+    cz = (chg - chg.mean()) / (chg.std() + 1e-9)
+    phase = int(np.argmax([np.mean(cz[p::4]) + 0.5 * np.mean(kz[p::4]) for p in range(4)]))
+    bars = np.arange(phase, nb - 3, 4)  # beat index of each bar's beat 1
+    t_beats = beats * HOP / ASR
+    return {"beats": beats, "t": t_beats, "f": f, "bars": bars, "period_s": period / FPS, "nb": nb}
+
+
+def sections(A):
+    """Section boundaries (bar indices) from a bar-level self-similarity novelty curve."""
+    f, bars = A["f"], A["bars"]
+    nbar = len(bars)
+    vg = A["f"]["voc_e"]
+    vthr = 0.25 * np.percentile(vg, 90)
+    bz = (f["bands"] - f["bands"].mean(1, keepdims=True)) / (f["bands"].std(1, keepdims=True) + 1e-9)
+    feats = []
+    for b in bars:
+        s = slice(b, b + 4)
+        feats.append(np.r_[
+            unit(f["inst"][:, s].mean(1)) * 1.0,
+            unit(bz[:, s].mean(1)) * 1.0,
+            [2.0 * np.mean(vg[s] > vthr)],
+            [np.log1p(f["drum_e"][s].mean() / (np.median(f["drum_e"]) + 1e-9))],
+        ])
+    X = np.array(feats)
+    X = (X - X.mean(0)) / (X.std(0) + 1e-9)
+    X = unit(X, axis=1)
+    S = X @ X.T
+    K = 4
+    g = np.exp(-0.5 * (np.arange(-K, K) + 0.5) ** 2 / (K * 0.6) ** 2)
+    ker = np.outer(g, g) * np.outer(np.sign(np.arange(-K, K) + 0.5), np.sign(np.arange(-K, K) + 0.5))
+    Sp = np.pad(S, K, mode="edge")
+    nov = np.array([np.sum(Sp[i:i + 2 * K, i:i + 2 * K] * ker) for i in range(nbar)])
+    nov = np.maximum(nov, 0)
+    thr = np.median(nov) + 0.4 * nov.std()
+    bounds = [0]
+    for i in range(2, nbar - 2):
+        if nov[i] >= thr and nov[i] == nov[max(0, i - 2):i + 3].max() and i - bounds[-1] >= 4:
+            bounds.append(i)
+    if nbar - bounds[-1] < 4 and len(bounds) > 1:
+        bounds.pop()
+    bounds.append(nbar)
+    return bounds, nov
+
+
+def find_layers(A, bounds, skip=None, max_layers=3):
+    """Score host-section x source-offset layer candidates. Overlay = the source's vocal stem only."""
+    f, bars, t = A["f"], A["bars"], A["t"]
+    nb, nbar = A["nb"], len(bars)
+    v = f["voc_e"]
+    v_thr = 0.25 * np.percentile(v, 90)
+    v_on = v > v_thr
+    full_e = f["full_e"]
+    vc = f["voc"] - f["voc"][:, v_on].mean(1, keepdims=True)
+    vc = unit(vc)
+    cands = []
+    secs = list(zip(bounds[:-1], bounds[1:]))
+    for si, (h0, h1) in enumerate(secs):
+        L = h1 - h0
+        for k in sorted({min(L, 16), min(L, 8), min(L, 4)}, reverse=True):
+            if k < 4:
+                continue
+            a0 = h1 - k  # a layer always ends where the host's section ends (its exit is masked by the change)
+            hb0, hb1 = bars[a0], bars[a0] + 4 * k
+            if hb1 > nb:
+                continue
+            t0, t1 = t[hb0], t[min(hb1, len(t) - 1)]
+            if skip and not (t1 <= skip[0] or t0 >= skip[1]):
+                continue
+            # exit masked: the next section is at least as full, or the song ends
+            if h1 < nbar:
+                nxt = full_e[bars[h1]:bars[h1] + 8].mean()
+                prv = full_e[hb1 - 8:hb1].mean()
+                if nxt < 0.85 * prv:
+                    continue
+            for s0 in range(0, nbar - k + 1):
+                if abs(s0 - a0) < k:
+                    continue
+                sb0 = bars[s0]
+                sb1 = sb0 + 4 * k
+                if sb1 > nb:
+                    continue
+                hs, ss = slice(hb0, hb1), slice(sb0, sb1)
+                inst = np.sum(f["inst"][:, hs] * f["inst"][:, ss], axis=0)
+                inst_bar = inst.reshape(k, 4).mean(1)
+                src_v = v_on[ss].mean()
+                if inst.mean() < 0.80 or inst_bar.min() < 0.62 or src_v < 0.40:
+                    continue
+                both = v_on[hs] & v_on[ss]
+                clash = both.mean()
+                same = float(np.mean(np.sum(vc[:, hs] * vc[:, ss], axis=0)[both])) if both.sum() >= 4 else 0.0
+                if same > 0.6:
+                    continue  # the same melody again: doubling, not a new layer
+                # the source vocal against the host's chords (it fit its own; must fit here too)
+                cons = float(np.mean(np.sum(f["voc"][:, ss] * f["inst"][:, hs], axis=0)[v_on[ss]]))
+                cons_own = float(np.mean(np.sum(f["voc"][:, ss] * f["inst"][:, ss], axis=0)[v_on[ss]]))
+                if cons < cons_own - 0.06:
+                    continue
+                host_quiet = 1.0 - v_on[hs].mean()
+                score = (inst.mean() + 0.5 * inst_bar.min() + 0.25 * src_v + 0.3 * host_quiet - 0.45 * clash
+                         + 0.5 * (cons - cons_own) + 0.04 * k / 4)
+                cands.append({"score": score, "h0": a0, "k": k, "s0": s0, "inst": inst.mean(), "instMin": inst_bar.min(),
+                              "srcV": src_v, "clash": clash, "same": same, "cons": cons - cons_own, "t0": t0, "t1": t1,
+                              "src_t0": t[sb0], "sec": si})
+    cands.sort(key=lambda c: c["score"], reverse=True)
     chosen = []
-    for p in sorted(raw_pairs, key=lambda x: x["score"], reverse=True):
-        if len(chosen) >= max_pairs:
+    for c in cands:
+        if len(chosen) >= max_layers:
             break
-        if any(abs(p["t"] - q["t"]) < dur_m + 18.0 for q in chosen):
+        if any(not (c["h0"] + c["k"] + 4 <= q["h0"] or q["h0"] + q["k"] + 4 <= c["h0"]) for q in chosen):
             continue
-        chosen.append(p)
-    chosen.sort(key=lambda x: x["t"])
-    return chosen
+        if any(abs(c["s0"] - q["s0"]) < 4 for q in chosen):
+            continue  # vary the material
+        chosen.append(c)
+    return sorted(chosen, key=lambda c: c["h0"])
 
 
-def compose_dj_upgrade(full_st, orig11, sr=SR, anchor_off=None, clip_dur=0.0, max_pairs=4):
-    """Build a DJ-upgraded mix by layering harmonious, beat-locked verse×chorus moments when they sound good."""
-    song_dur = len(orig11) / ASR
-    skip_range = (
-        (anchor_off - 1.5, anchor_off + clip_dur + 1.5)
-        if anchor_off is not None and clip_dur > 0 and clip_dur < song_dur * 0.55
-        else None
-    )
-    pairs = find_dj_layer_pairs(full_st, orig11, sr=sr, dur_m=12.0, max_pairs=max_pairs, skip_range=skip_range)
-    if not pairs:
+def _env(x_m, sr, win_s=0.05):
+    w = max(8, int(win_s * sr))
+    c = np.concatenate([[0.0], np.cumsum(x_m.astype(np.float64) ** 2)])
+    e = np.sqrt(np.maximum(0.0, (c[w:] - c[:-w]) / w))
+    return np.pad(e, (w // 2, len(x_m) - len(e) - w // 2), mode="edge")
+
+
+def render_layers(full_st, stems, A, layers, sr=SR):
+    """Club-master the song, then add each layer's source vocal, sample-locked on the drums, entering with its
+    pickup and leaving with its last word (plus an echo-out), host vocal tucked 3 dB while both sing."""
+    out = dj_club_master(full_st, sr=sr, sub_db=2.4, air_db=1.2, width=1.24, punch_db=2.2).astype(np.float64)
+    voc = stems["vocals"].astype(np.float64)
+    voc_m = voc.mean(0)
+    env = _env(voc_m, sr)
+    thr = 0.18 * float(np.percentile(env, 90))
+    active = env > thr
+    lead = float(np.median(env[active])) if active.any() else 1e-3
+    inst = (stems["drums"] + stems["bass"] + stems["other"]).mean(0)
+    t, bars = A["t"], A["bars"]
+    beat_n = int(round(A["period_s"] * sr))
+    ir = make_ir(sr, rt60=1.5, predelay=0.022)
+    placed = 0
+    for L in layers:
+        hb0, sb0, nbt = bars[L["h0"]], bars[L["s0"]], 4 * L["k"]
+        i_h, i_s = int(round(t[hb0] * sr)), int(round(t[sb0] * sr))
+        lk, wc = fine_lag(inst[i_s:i_s + 4 * sr], inst, i_h, sr=sr, win_s=4.0, search_ms=50)
+        off = (lk - i_s) if wc >= 0.3 else (i_h - i_s)  # beat grid alone when the instrumentals differ too much
+        e = min(nbt, len(t) - 1 - max(hb0, sb0))
+        drift = (t[sb0 + e] - t[sb0]) - (t[hb0 + e] - t[hb0])
+        log(f"   layer @{t[hb0]:.1f}s <- {t[sb0]:.1f}s  {L['k']} bars  lock {wc:.2f} drift {drift * 1000:.0f} ms")
+        if abs(drift) > 0.03:
+            log("   skipped: tempo drifts between the two parts")
+            continue
+        s0 = i_s
+        s1 = int(round(t[min(sb0 + nbt, len(t) - 1)] * sr))
+        # pickup: a phrase that starts before the bar line comes in with its first word
+        quiet = int(0.12 * sr)
+        fi = int(0.04 * sr)
+        if active[max(0, s0 - int(0.08 * sr)):s0].any():
+            j = s0
+            while j > s0 - 2 * beat_n and j > quiet and active[j - quiet:j].any():
+                j -= int(0.01 * sr)
+            if j > s0 - 2 * beat_n:
+                s0 = j  # a pickup into the bar: start on its first word
+            else:
+                fi = beat_n  # mid-line at the bar: swell in over a beat instead of cutting in mid-word
+        # exit: finish the last word, then echo it out
+        echo = False
+        if active[s1 - int(0.08 * sr):s1].any():
+            j = s1
+            while j < s1 + 2 * beat_n and j + quiet < len(active) and active[j:j + quiet].any():
+                j += int(0.01 * sr)
+            echo = j >= s1 + 2 * beat_n
+            s1 = j
+        s0, s1 = max(0, s0), min(voc.shape[1], s1, out.shape[1] - off)
+        ov = highpass_stereo(voc[:, s0:s1], sr=sr, fc=140.0)
+        n = ov.shape[1]
+        fo = int((0.5 * beat_n) if echo else 0.05 * sr)
+        ramp = np.ones(n)
+        ramp[:fi] = np.linspace(0, 1, fi)
+        ramp[-fo:] = np.cos(np.linspace(0, math.pi / 2, fo)) ** 2
+        seg_act = active[s0:s1]
+        lvl = float(np.median(env[s0:s1][seg_act])) if seg_act.any() else lead
+        g = max(0.5, min(2.0, lead / (lvl + 1e-9))) * (0.72 if L["clash"] > 0.35 else 0.88)
+        ov = ov * ramp[None, :] * g
+        wet = np.stack([convolve(ov[c], ir[c]) for c in range(2)])
+        ov = ov + 0.16 * wet
+        d0 = s0 + off
+        if L["clash"] > 0.2:  # tuck the host vocal ~3 dB while the layer sings
+            ov_env = np.clip(_env(ov.mean(0), sr, 0.15) / (thr * g + 1e-9), 0, 1)
+            out[:, d0:d0 + n] -= 0.29 * stems["vocals"][:, d0:d0 + n] * ov_env[None, :]
+        out[:, d0:d0 + n] += ov
+        if echo:
+            add_pingpong_throw(out, ov[:, -beat_n:].astype(np.float32), d0 + n, A["period_s"], sr=sr)
+        placed += 1
+    return out.astype(np.float32), placed
+
+
+def compose_dj_upgrade(full_st, anchor_off=None, clip_dur=0.0, sr=SR):
+    """The DJ mix: split stems, find the song's beat grid and sections, then layer vocals from elsewhere in the song
+    over sections whose chords they fit, each ending where the host section ends. Returns (audio, layers) or (None, 0)."""
+    if sr != SR or full_st.shape[1] < 45 * sr:  # Demucs works at 44.1 kHz; short songs have nothing to borrow
         return None, 0
-    out = full_st.astype(np.float32).copy()
-    for p in pairs:
-        i_d = int(round(p["t"] * sr))
-        i_s = int(round(p["srcT"] * sr))
-        n = min(int(round(p["dur"] * sr)), out.shape[1] - i_d, full_st.shape[1] - i_s)
-        if i_d >= 0 and i_s >= 0 and n > sr:
-            g_dj = 0.82 if p["dst_vr"] < 0.34 else 0.72
-            out[:, i_d:i_d + n] = _dj_blend_overlay(
-                out[:, i_d:i_d + n], full_st[:, i_s:i_s + n], sr=sr,
-                gain=g_dj, fade_s=1.6, duck_db=5.0, widen=1.22, hp_fc=210.0,
-            )
-    return out, len(pairs)
+    stems = separate_stems(full_st, sr)
+    if stems is None:
+        return None, 0
+    A = analyze(full_st, stems, sr)
+    bounds, nov = sections(A)
+    log(f"  tempo {60 / A['period_s']:.1f} BPM, {len(A['bars'])} bars, sections at",
+        [round(float(A["t"][A["bars"][b]]), 1) for b in bounds[:-1]])
+    skip = (anchor_off - 1.5, anchor_off + clip_dur + 1.5) if anchor_off is not None and clip_dur > 0 else None
+    layers = find_layers(A, bounds, skip=skip)
+    for L in layers:
+        log(f"  chosen: host {L['t0']:.1f}-{L['t1']:.1f}s <- vocal from {L['src_t0']:.1f}s  ({L['k']} bars, score {L['score']:.2f})")
+    if not layers:
+        return None, 0
+    return render_layers(full_st, stems, A, layers, sr)
 
 
 # ---------------------------------------------------------------- outside services
@@ -2289,7 +2390,6 @@ def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, cli
     ref_slice = None
     x_normal = x
     x_dj, n_dj = None, 0
-    orig11 = None
     anc_off, anc_dur = dj_anchor if dj_anchor else (clip_off, 0.0)
     if clip_path is not None and clip_off is not None:
         try:
@@ -2305,9 +2405,7 @@ def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, cli
                 log(f"  applied master character: {master_char}")
             res_info = extract_clip_residual(clip_st, x[:, i0:i0 + clip_st.shape[1]], sr=SR)
             if res_info:
-                orig11 = _downsample_to_asr(x.mean(0), SR)
-                x_dj, n_dj = apply_residual_artistry(x, orig11, res_info, clip_off, anc_dur, sr=SR, include_anchor=True)
-                # Normal version keeps only the clip's own anchor layer (no extra DJ spots)
+                # the edit's own extras stay on the TikTok part only (copying them elsewhere added beats that then vanished)
                 x_normal = x.astype(np.float64).copy()
                 if res_info["kind"] == "accomp":
                     acc_st = res_info["audio"]
@@ -2331,13 +2429,10 @@ def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, cli
         x = apply_master_character(x, master_char, sr=SR)
         x_normal = x
 
-    if n_dj == 0:
-        try:
-            if orig11 is None:
-                orig11 = _downsample_to_asr(x_normal.mean(0), SR)
-            x_dj, n_dj = compose_dj_upgrade(x_normal, orig11, sr=SR, anchor_off=anc_off, clip_dur=anc_dur)
-        except Exception as e:
-            log("  dj upgrade skipped:", e)
+    try:
+        x_dj, n_dj = compose_dj_upgrade(x_normal, anchor_off=anc_off, clip_dur=anc_dur)
+    except Exception as e:
+        log("  dj mix skipped:", e)
 
     dj_path = Path(out).with_name("dj.m4a")
     dj_path.unlink(missing_ok=True)
@@ -2371,6 +2466,17 @@ def render_layered(src, S, P, wet, placements, out, target_rms, anchor_fade_in=0
     dj_path.unlink(missing_ok=True)
     if len(placements) > 1:
         full_dj = mix_layered(orig_st, placements, sr=SR, wet=wet, anchor_fade_in=anchor_fade_in, eq_tilt=eq_tilt, eq_curve=eq_curve)
+        beat_s = estimate_beat_sec(_downsample_to_asr(orig_st.mean(0), SR))
+        full_dj = dj_club_master(full_dj, sr=SR, sub_db=2.0, air_db=1.0, width=1.20, punch_db=1.8)
+        for p in placements:
+            if p.get("anchor"):
+                continue
+            i_d = int(round(p["t"] * SR))
+            i_s = int(round(p["srcT"] * SR))
+            n = int(round(p["dur"] * SR))
+            tail_n = min(int(1.2 * SR), n // 3)
+            if 0 <= i_s and i_s + n <= orig_st.shape[1] and tail_n > 0:
+                add_pingpong_throw(full_dj, orig_st[:, i_s + n - tail_n:i_s + n], i_d + n, beat_s, sr=SR)
         encode_m4a(full_dj, dj_path, target_rms)
         log(f"  created DJ mix ({len(placements)} layered sections)")
     return full_normal.shape[1] / SR
@@ -2424,7 +2530,6 @@ def render_dj_extended(clip_path, src, S, P, wet, eq_tilt, off, out, eq_curve=No
     if master_char:
         full_st = apply_master_character(full_st, master_char, sr=SR)
         log(f"  applied master character (DJ): {master_char}")
-    res_info = extract_clip_residual(clip_st, full_st[:, i0:i0 + clip_st.shape[1]], sr=SR)
     full, clip_off = stitch_dj_extended(clip_st, full_st, off, sr=SR)
     dj_path = Path(out).with_name("dj.m4a")
     dj_path.unlink(missing_ok=True)
@@ -2432,17 +2537,10 @@ def render_dj_extended(clip_path, src, S, P, wet, eq_tilt, off, out, eq_curve=No
          "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "192k",
          str(out)], data=full.T.tobytes())
     full_dj, extra_n = None, 0
-    orig11 = _downsample_to_asr(full.mean(0), SR)
-    if res_info:
-        try:
-            full_dj, extra_n = apply_residual_artistry(full, orig11, res_info, clip_off, clip_st.shape[1] / SR, sr=SR, include_anchor=False)
-        except Exception as e:
-            log("  residual artistry skipped:", e)
-    if extra_n == 0:
-        try:
-            full_dj, extra_n = compose_dj_upgrade(full, orig11, sr=SR, anchor_off=clip_off, clip_dur=clip_st.shape[1] / SR)
-        except Exception as e:
-            log("  dj upgrade skipped:", e)
+    try:
+        full_dj, extra_n = compose_dj_upgrade(full, anchor_off=clip_off, clip_dur=clip_st.shape[1] / SR)
+    except Exception as e:
+        log("  dj mix skipped:", e)
     if full_dj is not None and extra_n > 0:
         run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
              "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "192k",
@@ -4012,12 +4110,23 @@ def selftest():
     wide_st = apply_master_character(stereo_src, {"width": 1.65, "punchDb": 0.0}, sr=ASR)
     mc_w = measure_master_character(wide_st, stereo_src, sr=ASR)
     assert mc_w is not None and mc_w["width"] >= 1.30, mc_w
-    out_anc, n_acc_add = apply_residual_artistry(syn_st, music, res_acc, 10.0, 10.0, sr=ASR, include_anchor=True)
-    assert np.all(np.isfinite(out_anc)) and out_anc.shape == syn_st.shape
     noise_st = np.random.default_rng(11).normal(0, 0.05, (2, 50 * ASR)).astype(np.float32)
-    dj_n, dj_cnt = compose_dj_upgrade(noise_st, noise_st.mean(0), sr=ASR)
-    assert dj_n is None and dj_cnt == 0
+    assert compose_dj_upgrade(noise_st, sr=ASR) == (None, 0)
+    clicks = np.zeros(40 * ASR, np.float32)  # beat grid: a 100 BPM click with accents on beat 1
+    for i in range(64):
+        j = int((0.3 + i * 0.6) * ASR)
+        clicks[j:j + 200] += (1.0 if i % 4 == 0 else 0.5) * np.hanning(200) * np.sin(np.arange(200) * 0.9)
+    on_c = onset_curve(band_features(clicks))
+    bt_c, steady_c = steady_grid(on_c, track_beats(on_c, tempo_period(on_c)))
+    assert steady_c and abs(np.median(np.diff(bt_c)) * HOP / ASR - 0.6) < 0.01
     assert "dj" in FILES
+    beat_m = estimate_beat_sec(music)
+    assert 0.35 <= beat_m <= 0.75, beat_m
+    cm_s = dj_club_master(stereo_src, sr=ASR)
+    assert cm_s.shape == stereo_src.shape and np.all(np.isfinite(cm_s))
+    r_in = float(np.sqrt(np.mean(stereo_src ** 2)))
+    r_out = float(np.sqrt(np.mean(cm_s ** 2)))
+    assert abs(r_out - r_in) / (r_in + 1e-9) < 0.05
     print("selftest ok")
 
 
