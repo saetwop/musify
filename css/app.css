@@ -424,6 +424,27 @@ svg { width: 24px; height: 24px; display: block; }
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--aura) 30%, transparent);
 }
 .edit-pill.is-clip { background: rgb(255 255 255 / 0.06); color: var(--soft); box-shadow: inset 0 0 0 1px var(--line); }
+.edit-row { display: flex; align-items: center; gap: 10px; margin: 12px 0 2px; }
+.edit-row .edit-pill { display: block; margin: 0; min-width: 0; } /* block, so a long label ends in … */
+/* the edit's filter, on or off for this listen */
+.fx-toggle {
+  position: relative; flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 8px;
+  height: 32px; padding: 0 5px 0 12px; border-radius: 999px;
+  font-size: 13px; font-weight: 700; color: var(--soft); background: rgb(255 255 255 / 0.06);
+  box-shadow: inset 0 0 0 1px var(--line); transition: color 200ms;
+}
+.fx-toggle::after { content: ""; position: absolute; inset: -6px -4px; } /* 44px tap target */
+.switch {
+  position: relative; width: 38px; height: 22px; border-radius: 999px; background: rgb(255 255 255 / 0.16);
+  transition: background 240ms var(--out);
+}
+.switch i {
+  position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.35); transition: transform 260ms var(--spring);
+}
+.fx-toggle[aria-checked="true"] { color: var(--text); }
+.fx-toggle[aria-checked="true"] .switch { background: color-mix(in srgb, var(--aura) 70%, white); }
+.fx-toggle[aria-checked="true"] .switch i { transform: translateX(16px); }
 
 .scrub { margin: 16px 0 6px; }
 .scrub input {

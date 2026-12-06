@@ -161,7 +161,12 @@
       <button type="button" role="radio" data-ver="clip" aria-checked="false">TikTok clip</button>
       <button type="button" role="radio" data-ver="full" aria-checked="true">Full song</button>
     </div>
-    <p class="edit-pill" id="editLine"></p>
+    <div class="edit-row">
+      <p class="edit-pill" id="editLine"></p>
+      <button class="fx-toggle" id="fxToggle" type="button" role="switch" aria-checked="true" hidden>
+        Filter<span class="switch" aria-hidden="true"><i></i></span>
+      </button>
+    </div>
 
     <div class="scrub" id="scrub">
       <input id="seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="Position">
