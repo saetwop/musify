@@ -1486,6 +1486,7 @@ _DEMUCS = None
 def separate_stems(x_st, sr=SR):
     """Demucs (htdemucs) split of (2, N) 44.1 kHz audio -> {drums, bass, other, vocals}: (2, N) float32, or None."""
     global _DEMUCS
+    os.environ.setdefault("HF_HUB_VERBOSITY", "error")  # the model comes from Hugging Face; no login needed or wanted
     try:
         import torch
         from demucs.apply import apply_model
