@@ -573,7 +573,7 @@ function renderNowPlaying() {
     $("npMaking").replaceWith(Object.assign(makingLine(t, true), { id: "npMaking" }));
     $("findStep").textContent = stepText(t);
   }
-  const djLabel = !t.label || /dj|layered/i.test(t.label) ? (t.label || "DJ mix") : `DJ mix · ${t.label}`;
+  const djLabel = t.djLabel ? `DJ mix · ${t.djLabel}` : !t.label || /dj|layered/i.test(t.label) ? (t.label || "DJ mix") : `DJ mix · ${t.label}`;
   $("editLine").textContent = S.ver === "dj" ? djLabel : S.ver === "full" ? t.label || "Full song" : "Original TikTok sound";
   $("editLine").classList.toggle("is-clip", S.ver === "clip");
   const part = S.ver !== "clip" && t.clipOffset != null;
@@ -1020,6 +1020,7 @@ async function collect(base, t, job) {
   for (const k of ["title", "artist", "kind", "label", "speed", "pitch", "reverb", "clipOffset", "partStart", "partEnd", "clipDuration",
     "fullDuration", "appleMusicUrl", "youtubeId", "youtubeTitle", "creator", "closest"]) if (job[k] !== undefined && job[k] !== null && job[k] !== "") meta[k] = job[k];
   meta.note = job.note || "";
+  meta.djLabel = job.djLabel || ""; // which remix the DJ mix is, or none
   await patch(t, { ...meta, status: "saving", step: 4 });
   renderAll();
   for (const kind of ["cover", "clip", "full", "dj"]) {

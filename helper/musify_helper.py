@@ -1849,6 +1849,150 @@ def compose_dj_upgrade(full_st, anchor_off=None, clip_dur=0.0, sr=SR):
     return render_layers(full_st, stems, A, layers, sr)
 
 
+# ---------------------------------------------------------------- DJ mix: a person-made remix first
+# The versions that sound best (Say It as the Shlohmo remix, Night Work as a 12M-view layered slowed edit) were made by
+# people, not generated. So the DJ mix is the most-played remix or "overlapped" (song layered with itself) version on
+# YouTube that Shazam confirms is this song, set to the edit's tempo. Only when there is none does the vocal-layer
+# composer above try, and when nothing fits there's no DJ mix.
+
+REMIX_RE = re.compile(r"\b(remix|rmx|flip|bootleg|rework|refix|vip|club mix|extended mix|overlap\w*|mashup)\b", re.I)
+NOT_REMIX_RE = re.compile(r"\b(instrumental|karaoke|acapella|a cappella|8d|nightcore|bass ?boost\w*|1 ?hour|hours|"
+                          r"cover|live|reaction|tutorial|piano|guitar|type beat)\b", re.I)
+
+
+def song_names(rec):
+    """The song's plain title and main artist for searching its remixes ("Wine Pon You", "Doja Cat")."""
+    title = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", clean_base_title(rec.get("title") or "")).strip()
+    title = re.split(r"\s+(?:ft\.?|feat\.?)\s+", title, flags=re.I)[0].strip()
+    yt = names_from(rec.get("youtubeTitle") or "")
+    artist = yt["artist"] if yt and norm(title) and norm(title) in norm(yt["title"]) else (rec.get("artist") or "")
+    artist = re.split(r",|&|\s+x\s+|\s+(?:feat\.?|ft\.?)\s+", artist, flags=re.I)[0].strip()
+    return title, artist
+
+
+def remix_candidates(title, artist, S=1.0, exclude=()):
+    """Remix / overlapped uploads of the song, best first: layered-with-itself versions, then plays, then the
+    edit's direction (a slowed edit prefers slowed versions)."""
+    nb = norm(title)
+    if not nb:
+        return []
+    found = {}
+    for q in (f"{title} {artist} remix", f"{title} {artist} overlapped", f"{title} remix"):
+        check_cancel()
+        try:
+            data = json.loads(yt_dlp("--flat-playlist", "-J", f"ytsearch12:{q}", timeout=120))
+        except Cancelled:
+            raise
+        except Exception as e:
+            log("  remix search failed:", q, e)
+            continue
+        for e in data.get("entries") or []:
+            vid, name, d = e.get("id"), e.get("title") or "", e.get("duration") or 0
+            if not vid or vid in exclude or not 100 <= d <= 600:
+                continue
+            nn = norm(name)
+            if nb not in nn or not REMIX_RE.search(name) or NOT_REMIX_RE.search(name):
+                continue
+            c = found.setdefault(vid, {"id": vid, "title": name, "views": 0})
+            c["views"] = max(c["views"], e.get("view_count") or 0)  # some searches leave the count out
+    out = []
+    for c in found.values():
+        name, nn = c["title"], norm(c["title"])
+        score = math.log10(c["views"] + 10)
+        if re.search(r"overlap", name, re.I) or nn.count(nb) >= 2:
+            score += 2.0
+        elif re.search(r"\sx\s|mashup", name, re.I):
+            score -= 1.0  # mixed with another song
+        slow, fast = bool(re.search(r"slowed", name, re.I)), bool(re.search(r"sped|speed ?up", name, re.I))
+        if (S < 0.97 and slow) or (S > 1.03 and fast):
+            score += 0.5
+        elif (S < 0.97 and fast) or (S > 1.03 and slow):
+            score -= 1.5
+        out.append(c | {"score": round(score, 2)})
+    return sorted(out, key=lambda c: c["score"], reverse=True)
+
+
+def remix_is_song(path, title, work):
+    """Shazam two slices: a remix has to come back as this song (any version of it)."""
+    want = norm(title)
+    for at in (45, 100):
+        probe = work / "remix_probe.wav"
+        run([FFMPEG, "-v", "error", "-y", "-ss", str(at), "-t", "15", "-i", str(path), str(probe)])
+        t = (shazam(probe) or {}).get("track") or {}
+        probe.unlink(missing_ok=True)
+        got = norm(t.get("title"))
+        if got and want in got:
+            return True
+    return False
+
+
+def bpm_of(x11):
+    return 60 * FPS / tempo_period(onset_curve(band_features(x11)))
+
+
+def remix_speed(remix11, full11, S):
+    """Speed for the remix so it moves like the edit. `full11` is the full song already at the edit's speed S.
+    The same song at about its own tempo (overlapped / slowed versions) is set to the edit's exact tempo;
+    a remix re-produced at a new tempo just gets the edit's speed change."""
+    r = bpm_of(remix11) / bpm_of(full11) * S  # remix tempo vs the original song's
+    while r < 0.75:
+        r *= 2
+    while r > 1.4:
+        r /= 2
+    return max(0.7, min(1.3, S / r if abs(r - 1) <= 0.2 else S))
+
+
+def make_dj_mix(tid, work, rec, clip_dur, target_rms):
+    """Write dj.m4a after the full song: a verified person-made remix if there is one, else layered vocals.
+    Returns the fields to save (which remix, so a rebuild reuses it)."""
+    full_p, dj_p = work / "full.m4a", work / "dj.m4a"
+    if not full_p.exists() or rec.get("transition") or rec.get("megamix"):
+        return {}
+    update(tid, stepText="Making the DJ mix")
+    S = float(rec.get("speed") or 1.0)
+    title, artist = song_names(rec)
+    full11 = load_audio(full_p)
+    picks = [rec["djRemix"]] if rec.get("djRemix") else remix_candidates(title, artist, S, {rec.get("youtubeId")})[:4]
+    for c in picks:
+        check_cancel()
+        f = None
+        try:
+            f = download_youtube(c["id"], work, name="remix")
+            sp = c.get("speed")
+            if sp is None:  # a new pick: it must be this song, and not just the original re-uploaded
+                if not remix_is_song(f, title, work):
+                    log(f"  remix skipped (Shazam says another song): {c['title']}")
+                    continue
+                sp = remix_speed(load_audio(f), full11, S)
+                y11 = load_audio(f, ASR, 1, speed_filter(sp, sp))
+                if clip_match(y11[len(y11) // 2: len(y11) // 2 + 20 * ASR], full11)[0] >= 0.80:
+                    log(f"  remix skipped (same audio as the full song): {c['title']}")
+                    continue
+            encode_m4a(load_audio(f, SR, 2, speed_filter(sp, sp)), dj_p, target_rms)
+            log(f"  DJ mix: {c['title']} at {sp:.3f}x")
+            return {"djRemix": {"id": c["id"], "title": c["title"], "speed": round(sp, 4)}, "djLabel": c["title"]}
+        except Cancelled:
+            raise
+        except Exception as e:
+            log("  remix failed:", c.get("id"), e)
+        finally:
+            if f:
+                f.unlink(missing_ok=True)
+    if rec.get("layered") and dj_p.exists():
+        return {"djRemix": None, "djLabel": ""}  # the edit's own layering, already rendered
+    dj_p.unlink(missing_ok=True)
+    try:
+        y, n = compose_dj_upgrade(load_audio(full_p, SR, 2), anchor_off=rec.get("clipOffset"), clip_dur=clip_dur)
+        if n:
+            encode_m4a(y, dj_p, target_rms)
+            log(f"  DJ mix: {n} vocal layers (no remix found)")
+    except Cancelled:
+        raise
+    except Exception as e:
+        log("  dj mix skipped:", e)
+    return {"djRemix": None, "djLabel": ""}
+
+
 # ---------------------------------------------------------------- outside services
 
 def find_item(o):
@@ -2375,7 +2519,7 @@ def encode_m4a(x, out, target_rms, ref_slice=None):
          str(out)], data=x.T.tobytes())
 
 
-def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, clip_path=None, clip_off=None, filter_ir=None, master_char=None, dj_anchor=None):
+def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, clip_path=None, clip_off=None, filter_ir=None, master_char=None):
     """Original -> edit speed/pitch -> matched IR or reverb+EQ filter -> master char -> full.m4a (normal) + dj.m4a (upgraded)."""
     x = load_audio(src, SR, 2, speed_filter(S, P))
     if filter_ir is not None:
@@ -2390,12 +2534,9 @@ def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, cli
             x = apply_eq_tilt(x, eq_tilt, sr=SR)
     ref_slice = None
     x_normal = x
-    x_dj, n_dj = None, 0
-    anc_off, anc_dur = dj_anchor if dj_anchor else (clip_off, 0.0)
     if clip_path is not None and clip_off is not None:
         try:
             clip_st = load_audio(clip_path, SR, 2)
-            anc_off, anc_dur = clip_off, clip_st.shape[1] / SR
             i0 = max(0, int(round(clip_off * SR)))
             ref_slice = (i0, i0 + clip_st.shape[1])
             if master_char is None:
@@ -2430,17 +2571,8 @@ def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, cli
         x = apply_master_character(x, master_char, sr=SR)
         x_normal = x
 
-    try:
-        x_dj, n_dj = compose_dj_upgrade(x_normal, anchor_off=anc_off, clip_dur=anc_dur)
-    except Exception as e:
-        log("  dj mix skipped:", e)
-
-    dj_path = Path(out).with_name("dj.m4a")
-    dj_path.unlink(missing_ok=True)
+    Path(out).with_name("dj.m4a").unlink(missing_ok=True)
     encode_m4a(x_normal, out, target_rms, ref_slice=ref_slice)
-    if x_dj is not None and n_dj > 0:
-        encode_m4a(x_dj, dj_path, target_rms, ref_slice=ref_slice)
-        log(f"  created DJ mix ({n_dj} upgraded spots)")
     return x_normal.shape[1] / SR
 
 
@@ -2537,16 +2669,6 @@ def render_dj_extended(clip_path, src, S, P, wet, eq_tilt, off, out, eq_curve=No
     run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
          "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "192k",
          str(out)], data=full.T.tobytes())
-    full_dj, extra_n = None, 0
-    try:
-        full_dj, extra_n = compose_dj_upgrade(full, anchor_off=clip_off, clip_dur=clip_st.shape[1] / SR)
-    except Exception as e:
-        log("  dj mix skipped:", e)
-    if full_dj is not None and extra_n > 0:
-        run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
-             "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "192k",
-             str(dj_path)], data=full_dj.T.tobytes())
-        log(f"  created DJ mix ({extra_n} upgraded spots)")
     return full.shape[1] / SR, clip_off
 
 
@@ -2807,8 +2929,7 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild, seen_vids=Non
                                eq_tilt=rec.get("eqTilt") or 0.0, eq_curve=eq_use,
                                clip_path=work / "clip.mp3" if rec.get("kind") != "upload" else None,
                                clip_off=off_use if rec.get("kind") != "upload" else None,
-                               filter_ir=(mf["ir"], mf["n_pre"]) if mf else None,
-                               dj_anchor=(off_use, len(clip_audio) / ASR) if off_use is not None else None)
+                               filter_ir=(mf["ir"], mf["n_pre"]) if mf else None)
         src.unlink(missing_ok=True)
         out["fullDuration"] = round(duration, 2)
         if rec.get("closest"):  # the user asked for the closest version despite the failed sound check
@@ -2905,8 +3026,7 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild, seen_vids=Non
             eq_curve = _measure_edit_eq(work / "clip.mp3", src, S, P, offset) if kind != "upload" else None
         duration = render_full(src, S, P, wet, work / "full.m4a", clip_rms, eq_tilt=eq_tilt, eq_curve=eq_curve,
                                clip_path=work / "clip.mp3" if kind != "upload" else None,
-                               clip_off=offset if kind != "upload" else None, filter_ir=filter_ir,
-                               dj_anchor=(offset, len(clip_audio) / ASR) if conf >= 4 else None)
+                               clip_off=offset if kind != "upload" else None, filter_ir=filter_ir)
         src.unlink(missing_ok=True)
         names = {}
         if kind == "respeed":  # a different song than Shazam named: take its name from the upload
@@ -2937,8 +3057,7 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild, seen_vids=Non
             eq_curve = _measure_edit_eq(work / "clip.mp3", src, S, P, offset) if kind != "upload" else None
         duration = render_full(src, S, P, wet, work / "full.m4a", clip_rms, eq_tilt=eq_tilt, eq_curve=eq_curve,
                                clip_path=work / "clip.mp3" if kind != "upload" else None,
-                               clip_off=offset if kind != "upload" else None, filter_ir=filter_ir,
-                               dj_anchor=(offset, len(clip_audio) / ASR) if conf >= 4 else None)
+                               clip_off=offset if kind != "upload" else None, filter_ir=filter_ir)
         src.unlink(missing_ok=True)
         label = ("Official release" + (f" · {version_tag(rec['_track']['title'])}" if version_tag(rec["_track"]["title"]) else "")) if (kind == "release" and wet == 0 and not mf) else recreated_label(S, P, wet, matched_filter=bool(mf))
         if kind == "release" and (wet > 0 or mf):
@@ -3656,9 +3775,10 @@ def process(tid, mode):
             dj = make_dj_extended(tid, work, rec, clip, clip_audio, hit, extra if extra.get("closest") else None)
             if dj:
                 extra = dj
+        dj = make_dj_mix(tid, work, rec | meta | extra, len(clip_audio) / ASR, clip_rms)
         rec.pop("_track", None)
         rec.pop("_bestMatch", None)
-        update(tid, status="done", step=4, stepText=STEPS[4], **(meta | extra))
+        update(tid, status="done", step=4, stepText=STEPS[4], **(meta | extra | dj))
     except Cancelled:
         rec.pop("_track", None)
         rec.pop("_bestMatch", None)
@@ -4113,6 +4233,9 @@ def selftest():
     assert mc_w is not None and mc_w["width"] >= 1.30, mc_w
     noise_st = np.random.default_rng(11).normal(0, 0.05, (2, 50 * ASR)).astype(np.float32)
     assert compose_dj_upgrade(noise_st, sr=ASR) == (None, 0)
+    assert song_names({"title": "Wine Pon You Reverb Slowed", "artist": "ahleleas",
+                       "youtubeTitle": "Doja Cat - Wine Pon You (Lyrics) ft. Konshens"}) == ("Wine Pon You", "Doja Cat")
+    assert song_names({"title": "Love Me Harder", "artist": "Ariana Grande & The Weeknd"}) == ("Love Me Harder", "Ariana Grande")
     clicks = np.zeros(40 * ASR, np.float32)  # beat grid: a 100 BPM click with accents on beat 1
     for i in range(64):
         j = int((0.3 + i * 0.6) * ASR)
