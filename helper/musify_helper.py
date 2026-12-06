@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1505,15 +1506,41 @@ def tempo_period(onset):
 
 REMIX_RE = re.compile(r"\b(remix|rmx|flip|bootleg|rework|refix|vip|club mix|extended mix|overlap\w*|mashup)\b", re.I)
 NOT_REMIX_RE = re.compile(r"\b(instrumental|karaoke|acapella|a cappella|8d|nightcore|bass ?boost\w*|1 ?hour|hours|"
-                          r"cover|live|reaction|tutorial|piano|guitar|type beat)\b", re.I)
+                          r"cover|live|reaction|tutorial|piano|guitar|type beat|loop\w*)\b", re.I)
+
+
+DJ_REMIX_V = 2
+_ARTIST_NOISE = {"slowed", "reverb", "reverbed", "official", "music", "audio", "records", "topic", "vevo", "remix", "edits", "edit"}
+
+
+def _fold_ascii(s):
+    s = (s or "").replace("ı", "i").replace("İ", "i")
+    return "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch)).lower()
+
+
+def _clean_match_title(s):
+    s = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", " ", s or "")
+    s = re.split(r"\s+(?:ft\.?|feat\.?)\s+", s, flags=re.I)[0]
+    return norm(_fold_ascii(clean_base_title(s)))
+
+
+def _artist_tokens(artist):
+    return [w for w in norm(_fold_ascii(artist)).split() if len(w) >= 3 and w not in _ARTIST_NOISE]
 
 
 def song_names(rec):
     """The song's plain title and main artist for searching its remixes ("Wine Pon You", "Doja Cat")."""
     title = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", clean_base_title(rec.get("title") or "")).strip()
     title = re.split(r"\s+(?:ft\.?|feat\.?)\s+", title, flags=re.I)[0].strip()
-    yt = names_from(rec.get("youtubeTitle") or "")
-    artist = yt["artist"] if yt and norm(title) and norm(title) in norm(yt["title"]) else (rec.get("artist") or "")
+    ytitle = rec.get("youtubeTitle") or ""
+    yt = names_from(ytitle)
+    if not yt and "-" in ytitle:
+        parts = re.split(r"\s*[-–—]\s*", ytitle, maxsplit=1)
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            yt = {"artist": parts[0].strip(), "title": parts[1].strip()}
+    nb_f = norm(_fold_ascii(title))
+    yt_ok = bool(yt and nb_f and re.search(rf"(?<![a-z0-9]){re.escape(nb_f)}(?![a-z0-9])", norm(_fold_ascii(yt["title"]))))
+    artist = yt["artist"] if yt_ok else (rec.get("artist") or "")
     artist = re.split(r",|&|\s+x\s+|\s+(?:feat\.?|ft\.?)\s+", artist, flags=re.I)[0].strip()
     return title, artist
 
@@ -1521,11 +1548,18 @@ def song_names(rec):
 def remix_candidates(title, artist, S=1.0, exclude=()):
     """Remix / overlapped uploads of the song, best first: layered-with-itself versions, then plays, then the
     edit's direction (a slowed edit prefers slowed versions)."""
-    nb = norm(title)
+    nb = norm(_fold_ascii(title))
     if not nb:
         return []
+    a_toks = _artist_tokens(artist) or ([norm(_fold_ascii(artist))] if norm(_fold_ascii(artist)) else [])
+    if len(nb) < 4 and not a_toks:
+        return []
+    qs = (f"{title} {artist} remix", f"{title} {artist} overlapped")
+    if len(nb) >= 4:
+        qs += (f"{title} remix", f"{title} overlapped")
+    title_pat = re.compile(rf"(?<![a-z0-9]){re.escape(nb)}(?![a-z0-9])")
     found = {}
-    for q in (f"{title} {artist} remix", f"{title} {artist} overlapped", f"{title} remix"):
+    for q in qs:
         check_cancel()
         try:
             data = json.loads(yt_dlp("--flat-playlist", "-J", f"ytsearch12:{q}", timeout=120))
@@ -1534,20 +1568,30 @@ def remix_candidates(title, artist, S=1.0, exclude=()):
         except Exception as e:
             log("  remix search failed:", q, e)
             continue
-        for e in data.get("entries") or []:
+        for idx, e in enumerate(data.get("entries") or []):
             vid, name, d = e.get("id"), e.get("title") or "", e.get("duration") or 0
             if not vid or vid in exclude or not 100 <= d <= 600:
                 continue
-            nn = norm(name)
-            if nb not in nn or not REMIX_RE.search(name) or NOT_REMIX_RE.search(name):
+            raw_no_par = re.sub(r"[\(\[].*?[\)\]]", " ", _fold_ascii(name))
+            nn = norm(_fold_ascii(name))
+            if not title_pat.search(nn) or not REMIX_RE.search(name) or NOT_REMIX_RE.search(name):
                 continue
-            c = found.setdefault(vid, {"id": vid, "title": name, "views": 0})
-            c["views"] = max(c["views"], e.get("view_count") or 0)  # some searches leave the count out
+            if len(nb) == 1 and re.search(rf"\b{re.escape(nb)}\.[a-z]", raw_no_par):
+                continue
+            if len(nb) < 4:
+                hay = f"{nn} {norm(_fold_ascii(e.get('channel') or ''))}"
+                if not any(re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", hay) for t in a_toks):
+                    continue
+            c = found.setdefault(vid, {"id": vid, "title": name, "views": 0, "rank": 99, "hits": 0})
+            c["views"] = max(c["views"], e.get("view_count") or 0)
+            c["rank"] = min(c["rank"], idx)
+            c["hits"] += 1
     out = []
     for c in found.values():
-        name, nn = c["title"], norm(c["title"])
-        score = math.log10(c["views"] + 10)
-        if re.search(r"overlap", name, re.I) or nn.count(nb) >= 2:
+        name, nn = c["title"], norm(_fold_ascii(c["title"]))
+        eff_views = c["views"] if c["views"] > 0 else max(10_000, int(1_000_000 / (c["rank"] + 1) ** 2))
+        score = math.log10(eff_views + 10) + 0.3 * min(2, c["hits"] - 1)
+        if re.search(r"overlap", name, re.I) or len(title_pat.findall(nn)) >= 2:
             score += 2.0
         elif re.search(r"\sx\s|mashup", name, re.I):
             score -= 1.0  # mixed with another song
@@ -1560,17 +1604,24 @@ def remix_candidates(title, artist, S=1.0, exclude=()):
     return sorted(out, key=lambda c: c["score"], reverse=True)
 
 
-def remix_is_song(path, title, work):
-    """Shazam two slices: a remix has to come back as this song (any version of it)."""
-    want = norm(title)
+def remix_is_song(path, title, work, shazam_key=None, artist=""):
+    """Shazam two slices: a remix has to come back as this song (same Shazam key or exact cleaned title)."""
+    want = _clean_match_title(title)
+    a_toks = _artist_tokens(artist)
     for at in (45, 100):
         probe = work / "remix_probe.wav"
         run([FFMPEG, "-v", "error", "-y", "-ss", str(at), "-t", "15", "-i", str(path), str(probe)])
         t = (shazam(probe) or {}).get("track") or {}
         probe.unlink(missing_ok=True)
-        got = norm(t.get("title"))
-        if got and want in got:
+        if shazam_key and str(t.get("key") or "") == str(shazam_key):
             return True
+        got = _clean_match_title(t.get("title"))
+        if got and got == want:
+            if len(want) >= 4:
+                return True
+            got_art = norm(_fold_ascii(t.get("subtitle")))
+            if a_toks and any(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", got_art) for tok in a_toks):
+                return True
     return False
 
 
@@ -1590,6 +1641,18 @@ def remix_speed(remix11, full11, S):
     return max(0.7, min(1.3, S / r if abs(r - 1) <= 0.2 else S))
 
 
+def song_coverage(x11, full11, win=8):
+    """How much of the song is in `x11`: the share of its 8 s stretches found there, overall and in its first
+    quarter. A looped upload (one overlapped part repeated for a song's length) holds only that part and skips the
+    opening; a real remix may trim parts (Wine Pon You's favourite has ~57%) but still starts where the song does."""
+    hits = [clip_match(full11[t * ASR:(t + win) * ASR], x11)[0] >= 0.55
+            for t in range(10, int(len(full11) / ASR) - 15, win)]
+    if not hits:
+        return 0.0, 0.0
+    q = max(1, len(hits) // 4)
+    return sum(hits) / len(hits), sum(hits[:q]) / q
+
+
 def make_dj_mix(tid, work, rec, target_rms):
     """Write dj.m4a after the full song: a verified person-made remix, if YouTube has one.
     Returns the fields to save (which remix, so a rebuild reuses it)."""
@@ -1600,7 +1663,8 @@ def make_dj_mix(tid, work, rec, target_rms):
     S = float(rec.get("speed") or 1.0)
     title, artist = song_names(rec)
     full11 = load_audio(full_p)
-    picks = [rec["djRemix"]] if rec.get("djRemix") else remix_candidates(title, artist, S, {rec.get("youtubeId")})[:4]
+    saved = rec.get("djRemix") if (rec.get("djRemix") or {}).get("v") == DJ_REMIX_V else None
+    picks = [saved] if saved else remix_candidates(title, artist, S, {rec.get("youtubeId")})[:6]
     for c in picks:
         check_cancel()
         f = None
@@ -1608,7 +1672,7 @@ def make_dj_mix(tid, work, rec, target_rms):
             f = download_youtube(c["id"], work, name="remix")
             sp = c.get("speed")
             if sp is None:  # a new pick: it must be this song, and not just the original re-uploaded
-                if not remix_is_song(f, title, work):
+                if not remix_is_song(f, title, work, shazam_key=rec.get("shazamKey"), artist=artist):
                     log(f"  remix skipped (Shazam says another song): {c['title']}")
                     continue
                 sp = remix_speed(load_audio(f), full11, S)
@@ -1616,9 +1680,13 @@ def make_dj_mix(tid, work, rec, target_rms):
                 if clip_match(y11[len(y11) // 2: len(y11) // 2 + 20 * ASR], full11)[0] >= 0.80:
                     log(f"  remix skipped (same audio as the full song): {c['title']}")
                     continue
+                cov, opening = song_coverage(y11, full11)
+                if cov < 0.5 or opening < 0.5:
+                    log(f"  remix skipped (has {cov:.0%} of the song, {opening:.0%} of its opening: a loop or a snippet): {c['title']}")
+                    continue
             encode_m4a(load_audio(f, SR, 2, speed_filter(sp, sp)), dj_p, target_rms)
             log(f"  DJ mix: {c['title']} at {sp:.3f}x")
-            return {"djRemix": {"id": c["id"], "title": c["title"], "speed": round(sp, 4)}, "djLabel": c["title"]}
+            return {"djRemix": {"v": DJ_REMIX_V, "id": c["id"], "title": c["title"], "speed": round(sp, 4)}, "djLabel": c["title"]}
         except Cancelled:
             raise
         except Exception as e:
@@ -3887,6 +3955,12 @@ def selftest():
     r_in = float(np.sqrt(np.mean(stereo_src ** 2)))
     r_out = float(np.sqrt(np.mean(cm_s ** 2)))
     assert abs(r_out - r_in) / (r_in + 1e-9) < 0.05
+    assert _clean_match_title("Wine Pon You Reverb Slowed") == "wine pon you"
+    assert _clean_match_title("M.A (Remix)") == "m a"
+    assert _clean_match_title("M. Slowed") == "m"
+    assert song_names({"title": "M. Slowed", "artist": "Buğra Slowed", "youtubeTitle": "Anil Emre daldal-m.(official Lyric video"}) == ("M.", "Anil Emre daldal")
+    assert song_names({"title": "Wine Pon You Reverb Slowed", "artist": "ahleleas", "youtubeTitle": "Doja Cat - Wine Pon You (Lyrics) ft. Konshens"}) == ("Wine Pon You", "Doja Cat")
+    assert DJ_REMIX_V >= 2
     print("selftest ok")
 
 
