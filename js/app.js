@@ -58,8 +58,7 @@ function icon(name) {
 
 const fmt = (s) => (Number.isFinite(s) && s >= 0 ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "0:00");
 const mb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`);
-const fullBytesOf = (t) => (t.fullBytes || 0) + (t.fullDryBytes || 0); // the full song and its no-filter twin
-const bytesOf = (t) => (t.clipBytes || 0) + fullBytesOf(t) + (t.coverBytes || 0);
+const bytesOf = (t) => (t.clipBytes || 0) + (t.fullBytes || 0) + (t.coverBytes || 0);
 const current = () => S.tracks.find((t) => t.id === S.currentId);
 const byId = (id) => S.tracks.find((t) => t.id === id);
 const playable = (t) => t.hasClip || t.hasFull || (t.streamUrl && Date.now() < (t.streamExpires || 0));
@@ -357,7 +356,7 @@ function jump(t) {
 }
 
 async function sourceFor(t, ver) {
-  const full = ver === "full" && t.hasFull && ((t.filterOff && t.hasFullDry && (await blobUrl(t, "fullDry"))) || (await blobUrl(t, "full")));
+  const full = ver === "full" && t.hasFull && (await blobUrl(t, "full"));
   if (full) return { url: full, ver: "full" };
   const clip = t.hasClip && (await blobUrl(t, "clip"));
   if (clip) return { url: clip, ver: "clip" };
@@ -383,7 +382,7 @@ async function playTrack(id, { ver, at = 0, autoplay = true, open = false, from 
     return;
   }
   const prev = current();
-  if (prev && prev.id !== id) { dropUrl(prev, "clip"); dropUrl(prev, "full"); dropUrl(prev, "fullDry"); }
+  if (prev && prev.id !== id) { dropUrl(prev, "clip"); dropUrl(prev, "full"); }
   S.currentId = id;
   S.ver = src.ver;
   DB.setKV("current", id);
@@ -473,25 +472,6 @@ function step(dir) {
   playTrack(i < 0 ? ids[0] : ids[(i + dir + ids.length) % ids.length]);
 }
 
-/** The edit's filter on or off for this song: swap to the other render at the same moment. The choice is kept
- *  per song, and looping replays whichever is loaded. */
-async function toggleFilter() {
-  const t = current();
-  if (!t?.hasFullDry) return;
-  await patch(t, { filterOff: !t.filterOff });
-  if (S.ver === "full") {
-    const at = audio.currentTime, playing = !audio.paused;
-    const src = await sourceFor(t, "full");
-    if (src) {
-      audio.src = src.url;
-      audio.addEventListener("loadedmetadata", () => jump(at), { once: true });
-      if (playing) audio.play().catch(() => {});
-    }
-  }
-  renderNowPlaying();
-  renderMini();
-}
-
 /** Switch clip <-> full and land on the same moment of the song. */
 function switchVersion(ver) {
   const t = current();
@@ -523,7 +503,7 @@ function renderMini() {
   if (!t) return;
   $("miniArt").replaceWith(Object.assign(artEl(t, "art-sm"), { id: "miniArt" }));
   $("miniTitle").textContent = t.title;
-  $("miniSub").textContent = [t.artist, S.ver === "full" ? (t.filterOff && t.hasFullDry ? "Full song · no filter" : "Full song") : "TikTok clip"].filter(Boolean).join(" · ");
+  $("miniSub").textContent = [t.artist, S.ver === "full" ? "Full song" : "TikTok clip"].filter(Boolean).join(" · ");
 }
 
 // ---------------------------------------------------------------- now playing
@@ -563,8 +543,6 @@ function renderNowPlaying() {
   $("editLine").classList.toggle("is-clip", S.ver !== "full");
   const part = S.ver === "full" && t.clipOffset != null;
   $("toClip").hidden = !part;
-  $("fxToggle").hidden = !(S.ver === "full" && t.hasFull && t.hasFullDry);
-  $("fxToggle").setAttribute("aria-checked", String(!t.filterOff));
   const [p0, p1] = partOf(t);
   $("toClip").setAttribute("aria-label", `Jump to the TikTok part, at ${fmt(p0)}`);
   const pct = (s) => (part && t.fullDuration ? `${Math.min(100, (s / t.fullDuration) * 100)}%` : "0%");
@@ -736,7 +714,7 @@ function pickFullFile(t) {
     URL.revokeObjectURL(probe.src);
     if (!duration) return toast("That file isn't audio this phone can play");
     if (t.id === S.currentId && S.ver === "full") await switchVersion("clip");
-    await dropFull(t);
+    dropUrl(t, "full");
     await DB.putBlob(`${t.id}:full`, file);
     await patch(t, { hasFull: true, fullBytes: file.size, fullDuration: duration, fullCleared: false, kind: "own",
       label: "Your file", clipOffset: null, partStart: null, partEnd: null, youtubeId: null, youtubeTitle: null,
@@ -875,7 +853,7 @@ async function deleteSong(t, message = "Deleted") {
     DB.setKV("current", null);
     closeNowPlaying();
   }
-  dropUrl(t, "clip"); dropUrl(t, "full"); dropUrl(t, "fullDry"); dropUrl(t, "cover");
+  dropUrl(t, "clip"); dropUrl(t, "full"); dropUrl(t, "cover");
   S.tracks = S.tracks.filter((x) => x !== t);
   await DB.deleteTrack(t.id);
   if (S.playlists.some((p) => p.ids.includes(t.id))) {
@@ -889,17 +867,11 @@ async function deleteSong(t, message = "Deleted") {
   sync();
 }
 
-/** Delete a song's full version and its no-filter twin from the phone; returns the bytes freed. */
-async function dropFull(t) {
-  const freed = fullBytesOf(t);
-  for (const kind of ["full", "fullDry"]) { dropUrl(t, kind); await DB.deleteBlob(`${t.id}:${kind}`); }
-  await patch(t, { hasFull: false, fullBytes: 0, hasFullDry: false, fullDryBytes: 0, fullCleared: true });
-  return freed;
-}
-
 async function removeFull(t, quiet = false) {
   if (t.id === S.currentId && S.ver === "full") await switchVersion("clip");
-  await dropFull(t);
+  dropUrl(t, "full");
+  await DB.deleteBlob(`${t.id}:full`);
+  await patch(t, { hasFull: false, fullBytes: 0, fullCleared: true });
   if (!quiet) toast("Full song removed. The clip stays.");
   renderAll();
 }
@@ -937,9 +909,11 @@ async function enforceCap(capBytes = S.settings.capMB * 1e6) {
     .sort((a, b) => (a.lastPlayed || a.addedAt) - (b.lastPlayed || b.addedAt));
   for (const v of victims) {
     if (total <= capBytes) break;
-    const n = await dropFull(v);
-    total -= n;
-    freed += n;
+    dropUrl(v, "full");
+    await DB.deleteBlob(`${v.id}:full`);
+    total -= v.fullBytes || 0;
+    freed += v.fullBytes || 0;
+    await patch(v, { hasFull: false, fullBytes: 0, fullCleared: true });
   }
   return freed;
 }
@@ -948,14 +922,17 @@ async function freeUp() {
   const twoWeeksAgo = Date.now() - 14 * 864e5;
   let freed = 0;
   for (const t of S.tracks.filter((x) => x.hasFull && x.id !== S.currentId && (x.lastPlayed || x.addedAt) < twoWeeksAgo)) {
-    freed += await dropFull(t);
+    dropUrl(t, "full");
+    await DB.deleteBlob(`${t.id}:full`);
+    freed += t.fullBytes || 0;
+    await patch(t, { hasFull: false, fullBytes: 0, fullCleared: true });
   }
   toast(freed ? `Freed ${mb(freed)}` : "Nothing to clear: every full song was played in the last 2 weeks");
   renderAll();
 }
 
 function renderStorage() {
-  const full = S.tracks.reduce((n, t) => n + fullBytesOf(t), 0);
+  const full = S.tracks.reduce((n, t) => n + (t.fullBytes || 0), 0);
   const rest = S.tracks.reduce((n, t) => n + (t.clipBytes || 0) + (t.coverBytes || 0), 0);
   const cap = S.settings.capMB * 1e6;
   $("mFull").style.width = `${Math.min(100, (full / cap) * 100)}%`;
@@ -984,12 +961,7 @@ async function collect(base, t, job) {
   meta.note = job.note || "";
   await patch(t, { ...meta, status: "saving", step: 4 });
   renderAll();
-  if (job.files?.full && !job.files.fullDry && t.hasFullDry) { // new full song without a filter: drop the old twin
-    dropUrl(t, "fullDry");
-    await DB.deleteBlob(`${t.id}:fullDry`);
-    await patch(t, { hasFullDry: false, fullDryBytes: 0 });
-  }
-  for (const kind of ["cover", "clip", "full", "fullDry"]) {
+  for (const kind of ["cover", "clip", "full"]) {
     if (!job.files?.[kind]) continue; // a newer clip from the PC replaces the old one
     const blob = await PC.file(base, t.id, kind);
     await DB.putBlob(`${t.id}:${kind}`, blob);
@@ -1149,7 +1121,6 @@ function wire() {
   $("pickerDone").addEventListener("click", () => closeSheet("picker"));
   $("picker").addEventListener("click", (e) => e.target.id === "picker" && closeSheet("picker"));
   $("shuffle").addEventListener("click", toggleShuffle);
-  $("fxToggle").addEventListener("click", toggleFilter);
   $("pcPill").addEventListener("click", () => { renderStorage(); openSheet("settings"); });
   $("openSettings").addEventListener("click", () => { renderStorage(); openSheet("settings"); });
   $("closeSettings").addEventListener("click", () => closeSheet("settings"));

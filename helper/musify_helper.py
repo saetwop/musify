@@ -1897,53 +1897,35 @@ def encode_m4a(x, out, target_rms, ref_slice=None):
          str(out)], data=x.T.tobytes())
 
 
-def drop_dry(out):
-    """Renders without a clean twin remove any full_dry.m4a left by an earlier attempt in this job."""
-    Path(out).with_name("full_dry.m4a").unlink(missing_ok=True)
-
-
 def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, clip_path=None, clip_off=None, filter_ir=None):
-    """Original -> edit speed/pitch -> matched IR or reverb+EQ filter -> optional SFX/accomp artistry -> AAC.
-    When a filter is applied, also writes full_dry.m4a (same speed and pitch, no filter) so the app can switch it off."""
+    """Original -> edit speed/pitch -> matched IR or reverb+EQ filter -> optional SFX/accomp artistry -> AAC."""
     x = load_audio(src, SR, 2, speed_filter(S, P))
-    plain, filtered = x, False
     if filter_ir is not None:
         x = apply_filter_ir(x, filter_ir[0], filter_ir[1])
-        filtered = True
     else:
         if wet > 0:
             ir = make_ir(SR)
             x = x + wet * np.stack([convolve(x[c], ir[c]) for c in range(2)])
-            filtered = True
         if eq_curve:
             x = apply_eq_curve(x, eq_curve, sr=SR)
-            filtered = True
         elif eq_tilt < -0.5:
             x = apply_eq_tilt(x, eq_tilt, sr=SR)
-            filtered = True
-    ref_slice = None
     if clip_path is not None and clip_off is not None:
         try:
             clip_st = load_audio(clip_path, SR, 2)
             i0 = max(0, int(round(clip_off * SR)))
-            ref_slice = (i0, i0 + clip_st.shape[1])
             res_info = extract_clip_residual(clip_st, x[:, i0:i0 + clip_st.shape[1]], sr=SR)
             if res_info:
                 orig11 = load_audio(src, ASR, 1, speed_filter(S, P))
                 x, _ = apply_residual_artistry(x, orig11, res_info, clip_off, clip_st.shape[1] / SR, sr=SR)
-                filtered = True
         except Exception as e:
             log("  residual artistry skipped:", e)
-    drop_dry(out)
-    if filtered:
-        encode_m4a(plain, Path(out).with_name("full_dry.m4a"), target_rms, ref_slice=ref_slice)
-    encode_m4a(x, out, target_rms, ref_slice=ref_slice)
+    encode_m4a(x, out, target_rms)
     return x.shape[1] / SR
 
 
 def render_transition(clip_path, src_a, src_b, S_a, P_a, S_b, P_b, off_a, off_b, t_in, t_out, out):
     """Render Full Song A -> exact TikTok clip transition -> Full Song B as 192 kbps AAC."""
-    drop_dry(out)
     clip_st = load_audio(clip_path, SR, 2)
     a_st = load_audio(src_a, SR, 2, speed_filter(S_a, P_a))
     b_st = load_audio(src_b, SR, 2, speed_filter(S_b, P_b))
@@ -1956,7 +1938,6 @@ def render_transition(clip_path, src_a, src_b, S_a, P_a, S_b, P_b, off_a, off_b,
 
 def render_layered(src, S, P, wet, placements, out, target_rms, anchor_fade_in=0.35, eq_tilt=0.0, eq_curve=None):
     """Render a self-layered edit across compatible sections of `src`, loudness-matched to the clip."""
-    drop_dry(out)
     orig_st = load_audio(src, SR, 2, speed_filter(S, P))
     full = mix_layered(orig_st, placements, sr=SR, wet=wet, anchor_fade_in=anchor_fade_in, eq_tilt=eq_tilt, eq_curve=eq_curve)
     rms = float(np.sqrt((full ** 2).mean())) or 1.0
@@ -1969,7 +1950,6 @@ def render_layered(src, S, P, wet, placements, out, target_rms, anchor_fade_in=0
 
 def render_megamix(clip_path, seg_specs, seg_files, xf_s, out, target_rms):
     """Render an extended DJ megamix chaining `seg_specs` with bass-swap crossfades as 192 kbps AAC."""
-    drop_dry(out)
     full = None
     for spec in seg_specs:
         if spec["type"] == "clip":
@@ -1997,7 +1977,6 @@ def render_megamix(clip_path, seg_specs, seg_files, xf_s, out, target_rms):
 
 def render_dj_extended(clip_path, src, S, P, wet, eq_tilt, off, out, eq_curve=None, filter_ir=None):
     """Render full `src` (with edit speed/IR or reverb+EQ + residual SFX/accomp artistry) around the TikTok clip."""
-    drop_dry(out)
     clip_st = load_audio(clip_path, SR, 2)
     full_st = load_audio(src, SR, 2, speed_filter(S, P))
     if filter_ir is not None:
@@ -3120,7 +3099,7 @@ def process(tid, mode):
         update(tid, status="failed", error=f"Something went wrong on the PC: {e}")
     finally:
         for f in work.glob("*"):
-            if f.name not in ("clip.mp3", "full.m4a", "full_dry.m4a", "cover.jpg"):
+            if f.name not in ("clip.mp3", "full.m4a", "cover.jpg"):
                 f.unlink(missing_ok=True)
         r = library.get(tid) or {}
         log(f"done {tid}: {r.get('status', 'deleted')} {r.get('label', '')}")
@@ -3155,9 +3134,7 @@ def worker():
 
 def files_of(tid):
     d = JOBS / tid
-    if not (d / "full.m4a").exists():  # a clean twin only travels with its full song
-        (d / "full_dry.m4a").unlink(missing_ok=True)
-    return {k: (d / f).stat().st_size for k, f in (("clip", "clip.mp3"), ("full", "full.m4a"), ("fullDry", "full_dry.m4a"), ("cover", "cover.jpg"))
+    return {k: (d / f).stat().st_size for k, f in (("clip", "clip.mp3"), ("full", "full.m4a"), ("cover", "cover.jpg"))
             if (d / f).exists()}
 
 
@@ -3167,8 +3144,7 @@ def public(rec):
 
 # ---------------------------------------------------------------- HTTP API
 
-FILES = {"clip": ("clip.mp3", "audio/mpeg"), "full": ("full.m4a", "audio/mp4"), "fullDry": ("full_dry.m4a", "audio/mp4"),
-         "cover": ("cover.jpg", "image/jpeg")}
+FILES = {"clip": ("clip.mp3", "audio/mpeg"), "full": ("full.m4a", "audio/mp4"), "cover": ("cover.jpg", "image/jpeg")}
 
 
 class Api(BaseHTTPRequestHandler):
