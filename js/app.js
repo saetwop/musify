@@ -62,6 +62,10 @@ const bytesOf = (t) => (t.clipBytes || 0) + (t.fullBytes || 0) + (t.djBytes || 0
 const current = () => S.tracks.find((t) => t.id === S.currentId);
 const byId = (id) => S.tracks.find((t) => t.id === id);
 const playable = (t) => t.hasClip || t.hasFull || (t.streamUrl && Date.now() < (t.streamExpires || 0));
+// a playlist entry is a song id, or "id#full" / "id#dj" to pin that version
+const entryId = (e) => e.split("#")[0];
+const entryVer = (e) => e.split("#")[1] || null;
+const entryOf = (t, ver) => (ver ? `${t.id}#${ver}` : t.id);
 const playlistOf = (f = S.filter) => (f.startsWith("pl:") ? S.playlists.find((p) => p.id === f.slice(3)) : null);
 const viewName = () => playlistOf()?.name || VIEWS[S.filter] || VIEWS.all;
 // the list follows the tab: Home shows its category, Search everything, Playlists the open playlist (or none)
@@ -179,11 +183,16 @@ function stepText(t) {
 
 // ---------------------------------------------------------------- library
 
+/** What the list shows: { t, entry, ver } rows. A playlist row can pin a version, so a song can be in it twice. */
+function visibleRows() {
+  const pl = playlistOf();
+  if (pl) return pl.ids.map((entry) => ({ t: byId(entryId(entry)), entry, ver: entryVer(entry) })).filter((r) => r.t);
+  return visible().map((t) => ({ t, entry: t.id, ver: null }));
+}
+
 function visible() {
   if (S.filter === "none") return [];
   const q = S.filter === "search" ? S.query.trim().toLowerCase() : "";
-  const pl = playlistOf();
-  if (pl) return pl.ids.map(byId).filter((t) => t && (!q || `${t.title} ${t.artist}`.toLowerCase().includes(q)));
   return sorted().filter((t) => {
     if (S.filter === "full" && !t.hasFull) return false;
     if (S.filter === "clip" && (t.hasFull || isMaking(t))) return false;
@@ -192,13 +201,13 @@ function visible() {
   });
 }
 
-function trackSub(t, isCur) {
+function trackSub(t, isCur, ver) {
   if (isMaking(t)) {
     return h("span", { class: "track-sub making-sub" },
       h("span", { class: "row-progress", style: `--p:${Math.max(0.08, stepOf(t) / 4)}`, "aria-hidden": "true" }),
       h("span", {}, stepText(t)));
   }
-  const [cls, word] = badge(t);
+  const [cls, word] = ver === "dj" && t.hasDj ? ["full", "DJ mix"] : ver === "full" && t.hasFull ? ["full", "Full"] : badge(t);
   const len = t.hasFull && t.fullDuration ? t.fullDuration : t.clipDuration;
   return h("span", { class: "track-sub" },
     isCur ? h("span", { class: "eq", "aria-hidden": "true" }, h("i"), h("i"), h("i")) : null,
@@ -208,7 +217,8 @@ function trackSub(t, isCur) {
 
 function renderLibrary() {
   syncFilter();
-  const list = visible();
+  const rows = S.filter === "none" ? [] : visibleRows();
+  const list = rows.map((r) => r.t);
   const { tab } = S;
   document.querySelectorAll(".tab").forEach((b) => (b.dataset.tab === tab ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
   $("searchBox").hidden = tab !== "search";
@@ -218,14 +228,14 @@ function renderLibrary() {
   $("tracks").hidden = S.filter === "none";
   if (S.filter === "none") renderPlaylists();
   const playing = !audio.paused;
-  $("tracks").replaceChildren(...list.map((t) => {
-    const isCur = t.id === S.currentId;
+  $("tracks").replaceChildren(...rows.map(({ t, entry, ver }) => {
+    const isCur = t.id === S.currentId && (!ver || ver === S.ver);
     const art = artEl(t, "art-row");
     return h("li", { class: `track${isCur && !playing ? " paused" : ""}`, "aria-current": isCur ? "true" : null },
       art,
-      h("span", { class: "track-text" }, h("span", { class: "track-title" }, t.title), trackSub(t, isCur)),
-      h("button", { class: "track-open", type: "button", "aria-label": `Play ${t.title}`, onclick: () => openTrack(t, art, list, viewName()) }),
-      h("button", { class: "icon-btn", type: "button", "aria-label": `Options for ${t.title}`, onclick: () => trackMenu(t) }, icon("more")));
+      h("span", { class: "track-text" }, h("span", { class: "track-title" }, t.title), trackSub(t, isCur, ver)),
+      h("button", { class: "track-open", type: "button", "aria-label": `Play ${t.title}`, onclick: () => openTrack(t, art, rows, viewName(), entry) }),
+      h("button", { class: "icon-btn", type: "button", "aria-label": `Options for ${t.title}`, onclick: () => trackMenu(t, entry) }, icon("more")));
   }));
 
   // "Jump back in": the songs you played last, as big covers
@@ -261,7 +271,7 @@ function renderLibrary() {
     c.dataset.count = counts[c.dataset.filter] || "";
   });
   $("empty").hidden = S.tracks.length > 0 || tab !== "home";
-  $("plEmpty").hidden = !(pl && S.tracks.length && !pl.ids.some(byId));
+  $("plEmpty").hidden = !(pl && S.tracks.length && !rows.length);
   $("noResults").hidden = !(S.tracks.length && !list.length && $("plEmpty").hidden && S.filter !== "none");
 }
 
@@ -312,11 +322,12 @@ function renderPlaylists() {
       h("span", { class: "track-text" }, h("span", { class: "track-title" }, "New playlist"),
         h("span", { class: "track-sub" }, "Group songs your way")))),
     ...S.playlists.map((p) => {
-      const songs = p.ids.map(byId).filter(Boolean);
+      const entries = p.ids.filter((e) => byId(entryId(e)));
+      const songs = [...new Set(entries.map(entryId))].map(byId);
       return h("li", {}, h("button", { class: "pl-row", type: "button", onclick: () => openPlaylist(p.id) },
         playlistCover(songs),
         h("span", { class: "track-text" }, h("span", { class: "track-title" }, p.name),
-          h("span", { class: "track-sub" }, `${songs.length} song${songs.length === 1 ? "" : "s"}`))));
+          h("span", { class: "track-sub" }, `${entries.length} song${entries.length === 1 ? "" : "s"}`))));
     }));
 }
 
@@ -414,22 +425,23 @@ function shuffled(ids, first) {
 
 /** Next/previous now walk these songs (the category or playlist you played from), shuffled if shuffle is on. */
 function setQueue(list, label, first) {
-  const order = list.map((t) => t.id);
+  const order = list.map((x) => x.entry || x.id);
+  S.entry = first;
   S.queue = { label, order, ids: S.settings.shuffle ? shuffled(order, first) : order };
   DB.setKV("queue", S.queue);
 }
 
 /** The big Play / Shuffle buttons: play everything you're looking at. */
 async function playView(shuffle) {
-  const list = visible().filter(playable);
+  const list = visibleRows().filter((r) => playable(r.t));
   if (!list.length) return;
   S.settings.shuffle = shuffle;
   S.settings.repeat = "all"; // play through the list, not one song on repeat
   audio.loop = false;
   await DB.setKV("settings", S.settings);
   const first = shuffle ? list[Math.floor(Math.random() * list.length)] : list[0];
-  setQueue(list, viewName(), first.id);
-  await playTrack(first.id);
+  setQueue(list, viewName(), first.entry);
+  await playTrack(first.t.id, { ver: first.ver });
   toast(`${shuffle ? "Shuffling" : "Playing"} ${viewName()}`);
 }
 
@@ -438,7 +450,7 @@ async function toggleShuffle() {
   if (S.settings.shuffle && S.settings.repeat === "one") { S.settings.repeat = "all"; audio.loop = false; } // or it would only loop this song
   await DB.setKV("settings", S.settings);
   if (S.queue) {
-    S.queue.ids = S.settings.shuffle ? shuffled(S.queue.order, S.currentId) : S.queue.order;
+    S.queue.ids = S.settings.shuffle ? shuffled(S.queue.order, curEntry()) : S.queue.order;
     DB.setKV("queue", S.queue);
   }
   renderNowPlaying();
@@ -446,15 +458,21 @@ async function toggleShuffle() {
 
 /** Tapping a song: the one already loaded keeps its place (and resumes if paused); any other starts fresh.
  *  `list` is what it was tapped in, which becomes the queue. */
-function openTrack(t, from, list, label) {
-  setQueue(list, label, t.id);
+function openTrack(t, from, list, label, entry = t.id) {
+  setQueue(list, label, entry);
+  const ver = entryVer(entry);
   const minimized = !$("mini").hidden; // something's already playing in the bar: stay there, the bar opens it
+  if (t.id === S.currentId && audio.src && ver && ver !== S.ver) {
+    switchVersion(ver).then(() => audio.play().catch(() => {}));
+    if (!minimized) openNowPlaying(from);
+    return;
+  }
   if (t.id === S.currentId && audio.src) {
     if (audio.paused) audio.play().catch(() => {});
     if (!minimized) openNowPlaying(from);
     return;
   }
-  playTrack(t.id, { open: !minimized, from });
+  playTrack(t.id, { ver, open: !minimized, from });
 }
 
 function togglePlay() {
@@ -467,11 +485,19 @@ function togglePlay() {
   audio.paused ? audio.play().catch(() => {}) : audio.pause();
 }
 
+/** The queue entry that's playing (the same song can be in a playlist twice, once per version). */
+function curEntry() {
+  const ids = S.queue?.order || [];
+  return ids.includes(S.entry) && entryId(S.entry) === S.currentId ? S.entry : ids.find((e) => entryId(e) === S.currentId);
+}
+
 function step(dir) {
-  const ids = (S.queue?.ids || sorted().map((t) => t.id)).filter((id) => { const t = byId(id); return t && playable(t); });
+  const ids = (S.queue?.ids || sorted().map((t) => t.id)).filter((e) => { const t = byId(entryId(e)); return t && playable(t); });
   if (!ids.length) return;
-  const i = ids.indexOf(S.currentId);
-  playTrack(i < 0 ? ids[0] : ids[(i + dir + ids.length) % ids.length]);
+  const i = ids.indexOf(curEntry());
+  const next = i < 0 ? ids[0] : ids[(i + dir + ids.length) % ids.length];
+  S.entry = next;
+  playTrack(entryId(next), { ver: entryVer(next) || undefined });
 }
 
 /** Switch clip <-> full <-> dj and land on the same moment of the song. */
@@ -688,7 +714,7 @@ function showActions(title, items) {
   $("actionsList").querySelector("button")?.focus({ preventScroll: true });
 }
 
-function trackMenu(t) {
+function trackMenu(t, entry) {
   const isCur = t.id === S.currentId;
   const items = [];
   items.push(isCur && !audio.paused
@@ -710,7 +736,7 @@ function trackMenu(t) {
   if (t.hasFull) items.push({ label: "Remove full song from phone", icon: "trash", run: () => removeFull(t) });
   items.push({ label: "Add to playlist", icon: "list", run: () => addToPlaylistMenu(t) });
   const pl = playlistOf();
-  if (pl?.ids.includes(t.id)) items.push({ label: `Remove from ${pl.name}`, icon: "trash", run: () => togglePlaylist(pl, t) });
+  if (pl && entry && pl.ids.includes(entry)) items.push({ label: `Remove from ${pl.name}`, icon: "trash", run: () => togglePlaylist(pl, t, false, entryVer(entry), entry) });
   items.push({ label: t.hasFull ? "Replace full song with a file" : "Add full song from a file", icon: "note", run: () => pickFullFile(t) });
   items.push({ label: "Open on TikTok", icon: "link", run: () => window.open(t.tiktokUrl, "_blank", "noopener") });
   items.push({ label: "Delete from Musify", icon: "trash", danger: true, run: () => confirmDelete(t) });
@@ -773,10 +799,10 @@ function askName(title, initial, action) {
   });
 }
 
-async function newPlaylist(withTrack) {
+async function newPlaylist(withTrack, ver) {
   const name = await askName("New playlist", "", "Create");
   if (!name) return;
-  const p = { id: crypto.randomUUID(), name, ids: withTrack ? [withTrack.id] : [], createdAt: Date.now() };
+  const p = { id: crypto.randomUUID(), name, ids: withTrack ? [entryOf(withTrack, ver)] : [], createdAt: Date.now() };
   S.playlists.push(p);
   await savePlaylists();
   if (withTrack) {
@@ -788,16 +814,28 @@ async function newPlaylist(withTrack) {
   }
 }
 
+// The entries a choice covers: a pinned version (a plain id counts as the full song), or with no version the song in any form.
+const coveredBy = (t, ver) => (e) => (ver === "dj" ? e === `${t.id}#dj` : ver === "full" ? e === `${t.id}#full` || e === t.id : entryId(e) === t.id);
+const inPlaylist = (p, t, ver) => p.ids.some(coveredBy(t, ver));
+
+/** Songs with a DJ mix pick which version goes in: full song, DJ mix, or both. */
 function addToPlaylistMenu(t) {
+  const choose = (p) => showActions(`Which “${t.title}”${p ? ` for ${p.name}` : ""}?`, ["full", "dj"].map((ver) => ({
+    label: ver === "dj" ? "DJ mix" : "Full song",
+    icon: p && inPlaylist(p, t, ver) ? "check" : "plus",
+    run: () => (p ? togglePlaylist(p, t, false, ver) : newPlaylist(t, ver)),
+  })));
   showActions(`Add “${t.title}” to`, [
-    ...S.playlists.map((p) => ({ label: p.name, icon: p.ids.includes(t.id) ? "check" : "plus", run: () => togglePlaylist(p, t) })),
-    { label: "New playlist", icon: "plus", run: () => newPlaylist(t) },
+    ...S.playlists.map((p) => ({ label: p.name, icon: inPlaylist(p, t) ? "check" : "plus", run: () => (t.hasDj ? choose(p) : togglePlaylist(p, t)) })),
+    { label: "New playlist", icon: "plus", run: () => (t.hasDj ? choose(null) : newPlaylist(t)) },
   ]);
 }
 
-async function togglePlaylist(p, t, quiet = false) {
-  const had = p.ids.includes(t.id);
-  p.ids = had ? p.ids.filter((id) => id !== t.id) : [...p.ids, t.id];
+/** Add or remove a song (or one pinned version of it). `entry` removes exactly that row. */
+async function togglePlaylist(p, t, quiet = false, ver = null, entry = null) {
+  const had = entry ? p.ids.includes(entry) : inPlaylist(p, t, ver);
+  const drop = entry ? (e) => e === entry : coveredBy(t, ver);
+  p.ids = had ? p.ids.filter((e) => !drop(e)) : [...p.ids, entryOf(t, ver)];
   await savePlaylists();
   if (!quiet) toast(had ? `Removed from ${p.name}` : `Added to ${p.name}`);
   renderLibrary();
@@ -837,15 +875,16 @@ function renderPicker() {
   const p = pickerFor;
   if (!p) return;
   $("pickerTitle").textContent = p.name;
-  $("pickList").replaceChildren(...sorted().map((t) => {
-    const on = p.ids.includes(t.id);
+  // a song with a DJ mix gets a row per version
+  $("pickList").replaceChildren(...sorted().flatMap((t) => (t.hasDj ? ["full", "dj"] : [null]).map((ver) => {
+    const on = inPlaylist(p, t, ver);
     return h("li", {}, h("button", { class: "pick", type: "button", role: "checkbox", "aria-checked": String(on),
-      onclick: async () => { await togglePlaylist(p, t, true); renderPicker(); } },
+      onclick: async () => { await togglePlaylist(p, t, true, ver); renderPicker(); } },
       artEl(t, "art-sm"),
       h("span", { class: "track-text" }, h("span", { class: "track-title" }, t.title),
-        h("span", { class: "track-sub" }, [t.artist, t.hasFull ? "Full song" : "Clip"].filter(Boolean).join(" · "))),
+        h("span", { class: "track-sub" }, [t.artist, ver === "dj" ? "DJ mix" : t.hasFull ? "Full song" : "Clip"].filter(Boolean).join(" · "))),
       h("span", { class: "check", "aria-hidden": "true" }, icon("check"))));
-  }));
+  })));
 }
 
 function confirmDelete(t) {
@@ -872,8 +911,8 @@ async function deleteSong(t, message = "Deleted") {
   dropUrl(t, "clip"); dropUrl(t, "full"); dropUrl(t, "dj"); dropUrl(t, "cover");
   S.tracks = S.tracks.filter((x) => x !== t);
   await DB.deleteTrack(t.id);
-  if (S.playlists.some((p) => p.ids.includes(t.id))) {
-    for (const p of S.playlists) p.ids = p.ids.filter((id) => id !== t.id);
+  if (S.playlists.some((p) => inPlaylist(p, t))) {
+    for (const p of S.playlists) p.ids = p.ids.filter((e) => entryId(e) !== t.id);
     await savePlaylists();
   }
   const pending = await DB.getKV("forget", []);
