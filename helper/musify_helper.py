@@ -1473,66 +1473,8 @@ def add_pingpong_throw(x_st, ov_tail, end_idx, beat_s, sr=SR):
         x_st[1, i_d:i_d + n_t] += (rep * pan_r).astype(np.float32)
 
 
-# ---------------------------------------------------------------- DJ mix: vocals layered on the song's own sections
-# A layer is only ever the vocal stem (no drums or bass, so the beat never changes), from a part of the song whose chords
-# match the host section beat for beat, sample-locked on a steady beat grid, ending exactly where the host section
-# ends, so the song's own change covers the exit. Nothing qualifies -> no DJ mix rather than a forced one.
-
 HOP = 256
 FPS = ASR / HOP
-_DEMUCS = None
-
-
-def separate_stems(x_st, sr=SR):
-    """Demucs (htdemucs) split of (2, N) 44.1 kHz audio -> {drums, bass, other, vocals}: (2, N) float32, or None."""
-    global _DEMUCS
-    os.environ.setdefault("HF_HUB_VERBOSITY", "error")  # the model comes from Hugging Face; no login needed or wanted
-    try:
-        import torch
-        from demucs.apply import apply_model
-        from demucs.pretrained import get_model
-    except Exception as e:
-        log("  stem split unavailable:", e)
-        return None
-    if _DEMUCS is None:
-        _DEMUCS = get_model("htdemucs")
-        _DEMUCS.eval()
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    wav = torch.from_numpy(np.ascontiguousarray(x_st, dtype=np.float32))
-    ref = wav.mean(0)
-    mu, sd = float(ref.mean()), float(ref.std()) + 1e-8
-    with torch.no_grad():
-        est = apply_model(_DEMUCS, ((wav - mu) / sd)[None], device=dev, split=True, overlap=0.25, progress=False)[0]
-    est = (est * sd + mu).cpu().numpy().astype(np.float32)
-    if dev == "cuda":
-        torch.cuda.empty_cache()
-    return {name: est[i] for i, name in enumerate(_DEMUCS.sources)}
-
-
-def track_beats(onset, period, tight=400.0):
-    """Dynamic-programming beat tracker (Ellis 2007): beat frame indices along `onset`."""
-    o = np.maximum(onset, 0.0)
-    o = o / (o.std() + 1e-9)
-    n = len(o)
-    offs = np.arange(max(1, int(round(period / 2))), int(round(2 * period)) + 1)
-    cost = -tight * np.log(offs / period) ** 2
-    score = o.copy()
-    back = np.full(n, -1)
-    for i in range(int(offs[0]), n):
-        js = i - offs
-        ok = js >= 0
-        c = score[js[ok]] + cost[ok]
-        k = int(np.argmax(c))
-        if c[k] > 0:
-            score[i] = o[i] + c[k]
-            back[i] = js[ok][k]
-    p = int(round(period))
-    i = n - 1 - p + int(np.argmax(score[n - 1 - p:]))
-    beats = []
-    while i >= 0:
-        beats.append(i)
-        i = back[i]
-    return np.array(beats[::-1], dtype=int)
 
 
 def tempo_period(onset):
@@ -1555,305 +1497,11 @@ def tempo_period(onset):
     return float(lags[k])
 
 
-def steady_grid(onset, beats):
-    """Studio songs sit on a click: fit one constant-tempo grid to the rhythm itself (tempo and phase that line up
-    the most onsets). Kept only if the tracked beats agree with it (on the beat or the offbeat), so songs whose
-    tempo really moves keep their tracked beats."""
-    o = np.maximum(onset, 0.0)
-    n = len(o)
-    P0 = float(np.median(np.diff(beats)))
-    best = (-1.0, P0, 0.0)
-    for P in np.linspace(0.98 * P0, 1.02 * P0, 161):
-        k = np.arange(int((n - 1 - P) / P) + 1)
-        phis = np.arange(0.0, P, 0.5)
-        idx = np.round(phis[:, None] + k[None, :] * P).astype(int)
-        sc = o[np.minimum(idx, n - 1)].sum(1)
-        j = int(np.argmax(sc))
-        if sc[j] > best[0]:
-            best = (float(sc[j]), float(P), float(phis[j]))
-    _, P, phi = best
-    rel = ((beats - phi) / P) % 1.0
-    on_grid = np.minimum(rel, 1 - rel) < 0.15
-    off_grid = np.abs(rel - 0.5) < 0.15
-    agree = float(np.mean(on_grid | off_grid))
-    if agree < 0.8:
-        return beats, False
-    grid = phi + P * np.arange(int((n - 1 - phi) / P) + 1)
-    return np.round(grid).astype(int), True
-
-
-def beat_sync(feat, beats):
-    """Average (d, frames) features over each beat interval -> (d, n_beats - 1)."""
-    out = np.empty((feat.shape[0], len(beats) - 1))
-    for i in range(len(beats) - 1):
-        a, b = beats[i], max(beats[i] + 1, beats[i + 1])
-        out[:, i] = feat[:, a:b].mean(1)
-    return out
-
-
-def rms_frames(x11):
-    n = 1 + (len(x11) - 1024) // HOP
-    idx = np.arange(1024)[None, :] + HOP * np.arange(n)[:, None]
-    return np.sqrt((x11[idx] ** 2).mean(1))[None, :]
-
-
-def unit(v, axis=0):
-    return v / (np.linalg.norm(v, axis=axis, keepdims=True) + 1e-9)
-
-
-def analyze(full_st, stems, sr=SR):
-    """Beat grid, bar grid and per-beat features of the song and its stems."""
-    mono = lambda st: _downsample_to_asr(st.mean(0), sr)
-    drums11 = mono(stems["drums"])
-    inst11 = mono(stems["bass"] + stems["other"])
-    voc11 = mono(stems["vocals"])
-    full11 = mono(full_st)
-    on_d = onset_curve(band_features(drums11))
-    on_f = onset_curve(band_features(full11))
-    onset = np.maximum(on_d, 0) / (on_d.std() + 1e-9) + 0.5 * np.maximum(on_f, 0) / (on_f.std() + 1e-9)
-    period = tempo_period(onset)
-    beats = track_beats(onset, period)
-    n_fr = len(onset)
-    beats, steady = steady_grid(onset, beats)
-    log(f"  beat grid: {'steady' if steady else 'tracked (tempo moves)'}")
-    ch_inst = chroma_features(inst11, smooth=1)
-    ch_voc = chroma_features(voc11, smooth=1)
-    m = min(n_fr, ch_inst.shape[1], ch_voc.shape[1])
-    beats = beats[beats < m - 1]
-    f = {
-        "inst": unit(beat_sync(ch_inst[:, :m], beats)),
-        "voc": unit(beat_sync(ch_voc[:, :m], beats)),
-        "voc_e": beat_sync(rms_frames(voc11)[:, :m], beats)[0],
-        "inst_e": beat_sync(rms_frames(inst11)[:, :m], beats)[0],
-        "drum_e": beat_sync(rms_frames(drums11)[:, :m], beats)[0],
-        "full_e": beat_sync(rms_frames(full11)[:, :m], beats)[0],
-        "bands": beat_sync(band_features(full11)[:, :m], beats),
-        "kick": beat_sync(band_features(drums11, bands=8)[:2, :m], beats).sum(0),
-    }
-    nb = len(beats) - 1
-    # downbeat phase: chords change and kicks land on beat 1
-    chg = np.r_[0.0, 1.0 - np.sum(f["inst"][:, 1:] * f["inst"][:, :-1], axis=0)]
-    kz = (f["kick"] - f["kick"].mean()) / (f["kick"].std() + 1e-9)
-    cz = (chg - chg.mean()) / (chg.std() + 1e-9)
-    phase = int(np.argmax([np.mean(cz[p::4]) + 0.5 * np.mean(kz[p::4]) for p in range(4)]))
-    bars = np.arange(phase, nb - 3, 4)  # beat index of each bar's beat 1
-    t_beats = beats * HOP / ASR
-    return {"beats": beats, "t": t_beats, "f": f, "bars": bars, "period_s": period / FPS, "nb": nb}
-
-
-def sections(A):
-    """Section boundaries (bar indices) from a bar-level self-similarity novelty curve."""
-    f, bars = A["f"], A["bars"]
-    nbar = len(bars)
-    vg = A["f"]["voc_e"]
-    vthr = 0.25 * np.percentile(vg, 90)
-    bz = (f["bands"] - f["bands"].mean(1, keepdims=True)) / (f["bands"].std(1, keepdims=True) + 1e-9)
-    feats = []
-    for b in bars:
-        s = slice(b, b + 4)
-        feats.append(np.r_[
-            unit(f["inst"][:, s].mean(1)) * 1.0,
-            unit(bz[:, s].mean(1)) * 1.0,
-            [2.0 * np.mean(vg[s] > vthr)],
-            [np.log1p(f["drum_e"][s].mean() / (np.median(f["drum_e"]) + 1e-9))],
-        ])
-    X = np.array(feats)
-    X = (X - X.mean(0)) / (X.std(0) + 1e-9)
-    X = unit(X, axis=1)
-    S = X @ X.T
-    K = 4
-    g = np.exp(-0.5 * (np.arange(-K, K) + 0.5) ** 2 / (K * 0.6) ** 2)
-    ker = np.outer(g, g) * np.outer(np.sign(np.arange(-K, K) + 0.5), np.sign(np.arange(-K, K) + 0.5))
-    Sp = np.pad(S, K, mode="edge")
-    nov = np.array([np.sum(Sp[i:i + 2 * K, i:i + 2 * K] * ker) for i in range(nbar)])
-    nov = np.maximum(nov, 0)
-    thr = np.median(nov) + 0.4 * nov.std()
-    bounds = [0]
-    for i in range(2, nbar - 2):
-        if nov[i] >= thr and nov[i] == nov[max(0, i - 2):i + 3].max() and i - bounds[-1] >= 4:
-            bounds.append(i)
-    if nbar - bounds[-1] < 4 and len(bounds) > 1:
-        bounds.pop()
-    bounds.append(nbar)
-    return bounds, nov
-
-
-def find_layers(A, bounds, skip=None, max_layers=3):
-    """Score host-section x source-offset layer candidates. Overlay = the source's vocal stem only."""
-    f, bars, t = A["f"], A["bars"], A["t"]
-    nb, nbar = A["nb"], len(bars)
-    v = f["voc_e"]
-    v_thr = 0.25 * np.percentile(v, 90)
-    v_on = v > v_thr
-    full_e = f["full_e"]
-    vc = f["voc"] - f["voc"][:, v_on].mean(1, keepdims=True)
-    vc = unit(vc)
-    cands = []
-    secs = list(zip(bounds[:-1], bounds[1:]))
-    for si, (h0, h1) in enumerate(secs):
-        L = h1 - h0
-        for k in sorted({min(L, 16), min(L, 8), min(L, 4)}, reverse=True):
-            if k < 4:
-                continue
-            a0 = h1 - k  # a layer always ends where the host's section ends (its exit is masked by the change)
-            hb0, hb1 = bars[a0], bars[a0] + 4 * k
-            if hb1 > nb:
-                continue
-            t0, t1 = t[hb0], t[min(hb1, len(t) - 1)]
-            if skip and not (t1 <= skip[0] or t0 >= skip[1]):
-                continue
-            # exit masked: the next section is at least as full, or the song ends
-            if h1 < nbar:
-                nxt = full_e[bars[h1]:bars[h1] + 8].mean()
-                prv = full_e[hb1 - 8:hb1].mean()
-                if nxt < 0.85 * prv:
-                    continue
-            for s0 in range(0, nbar - k + 1):
-                if abs(s0 - a0) < k:
-                    continue
-                sb0 = bars[s0]
-                sb1 = sb0 + 4 * k
-                if sb1 > nb:
-                    continue
-                hs, ss = slice(hb0, hb1), slice(sb0, sb1)
-                inst = np.sum(f["inst"][:, hs] * f["inst"][:, ss], axis=0)
-                inst_bar = inst.reshape(k, 4).mean(1)
-                src_v = v_on[ss].mean()
-                if inst.mean() < 0.80 or inst_bar.min() < 0.62 or src_v < 0.40:
-                    continue
-                both = v_on[hs] & v_on[ss]
-                clash = both.mean()
-                same = float(np.mean(np.sum(vc[:, hs] * vc[:, ss], axis=0)[both])) if both.sum() >= 4 else 0.0
-                if same > 0.6:
-                    continue  # the same melody again: doubling, not a new layer
-                # the source vocal against the host's chords (it fit its own; must fit here too)
-                cons = float(np.mean(np.sum(f["voc"][:, ss] * f["inst"][:, hs], axis=0)[v_on[ss]]))
-                cons_own = float(np.mean(np.sum(f["voc"][:, ss] * f["inst"][:, ss], axis=0)[v_on[ss]]))
-                if cons < cons_own - 0.06:
-                    continue
-                host_quiet = 1.0 - v_on[hs].mean()
-                score = (inst.mean() + 0.5 * inst_bar.min() + 0.25 * src_v + 0.3 * host_quiet - 0.45 * clash
-                         + 0.5 * (cons - cons_own) + 0.04 * k / 4)
-                cands.append({"score": score, "h0": a0, "k": k, "s0": s0, "inst": inst.mean(), "instMin": inst_bar.min(),
-                              "srcV": src_v, "clash": clash, "same": same, "cons": cons - cons_own, "t0": t0, "t1": t1,
-                              "src_t0": t[sb0], "sec": si})
-    cands.sort(key=lambda c: c["score"], reverse=True)
-    chosen = []
-    for c in cands:
-        if len(chosen) >= max_layers:
-            break
-        if any(not (c["h0"] + c["k"] + 4 <= q["h0"] or q["h0"] + q["k"] + 4 <= c["h0"]) for q in chosen):
-            continue
-        if any(abs(c["s0"] - q["s0"]) < 4 for q in chosen):
-            continue  # vary the material
-        chosen.append(c)
-    return sorted(chosen, key=lambda c: c["h0"])
-
-
-def _env(x_m, sr, win_s=0.05):
-    w = max(8, int(win_s * sr))
-    c = np.concatenate([[0.0], np.cumsum(x_m.astype(np.float64) ** 2)])
-    e = np.sqrt(np.maximum(0.0, (c[w:] - c[:-w]) / w))
-    return np.pad(e, (w // 2, len(x_m) - len(e) - w // 2), mode="edge")
-
-
-def render_layers(full_st, stems, A, layers, sr=SR):
-    """Club-master the song, then add each layer's source vocal, sample-locked on the drums, entering with its
-    pickup and leaving with its last word (plus an echo-out), host vocal tucked 3 dB while both sing."""
-    out = dj_club_master(full_st, sr=sr, sub_db=2.4, air_db=1.2, width=1.24, punch_db=2.2).astype(np.float64)
-    voc = stems["vocals"].astype(np.float64)
-    voc_m = voc.mean(0)
-    env = _env(voc_m, sr)
-    thr = 0.18 * float(np.percentile(env, 90))
-    active = env > thr
-    lead = float(np.median(env[active])) if active.any() else 1e-3
-    inst = (stems["drums"] + stems["bass"] + stems["other"]).mean(0)
-    t, bars = A["t"], A["bars"]
-    beat_n = int(round(A["period_s"] * sr))
-    ir = make_ir(sr, rt60=1.5, predelay=0.022)
-    placed = 0
-    for L in layers:
-        hb0, sb0, nbt = bars[L["h0"]], bars[L["s0"]], 4 * L["k"]
-        i_h, i_s = int(round(t[hb0] * sr)), int(round(t[sb0] * sr))
-        lk, wc = fine_lag(inst[i_s:i_s + 4 * sr], inst, i_h, sr=sr, win_s=4.0, search_ms=50)
-        off = (lk - i_s) if wc >= 0.3 else (i_h - i_s)  # beat grid alone when the instrumentals differ too much
-        e = min(nbt, len(t) - 1 - max(hb0, sb0))
-        drift = (t[sb0 + e] - t[sb0]) - (t[hb0 + e] - t[hb0])
-        log(f"   layer @{t[hb0]:.1f}s <- {t[sb0]:.1f}s  {L['k']} bars  lock {wc:.2f} drift {drift * 1000:.0f} ms")
-        if abs(drift) > 0.03:
-            log("   skipped: tempo drifts between the two parts")
-            continue
-        s0 = i_s
-        s1 = int(round(t[min(sb0 + nbt, len(t) - 1)] * sr))
-        # pickup: a phrase that starts before the bar line comes in with its first word
-        quiet = int(0.12 * sr)
-        fi = int(0.04 * sr)
-        if active[max(0, s0 - int(0.08 * sr)):s0].any():
-            j = s0
-            while j > s0 - 2 * beat_n and j > quiet and active[j - quiet:j].any():
-                j -= int(0.01 * sr)
-            if j > s0 - 2 * beat_n:
-                s0 = j  # a pickup into the bar: start on its first word
-            else:
-                fi = beat_n  # mid-line at the bar: swell in over a beat instead of cutting in mid-word
-        # exit: finish the last word, then echo it out
-        echo = False
-        if active[s1 - int(0.08 * sr):s1].any():
-            j = s1
-            while j < s1 + 2 * beat_n and j + quiet < len(active) and active[j:j + quiet].any():
-                j += int(0.01 * sr)
-            echo = j >= s1 + 2 * beat_n
-            s1 = j
-        s0, s1 = max(0, s0), min(voc.shape[1], s1, out.shape[1] - off)
-        ov = highpass_stereo(voc[:, s0:s1], sr=sr, fc=140.0)
-        n = ov.shape[1]
-        fo = int((0.5 * beat_n) if echo else 0.05 * sr)
-        ramp = np.ones(n)
-        ramp[:fi] = np.linspace(0, 1, fi)
-        ramp[-fo:] = np.cos(np.linspace(0, math.pi / 2, fo)) ** 2
-        seg_act = active[s0:s1]
-        lvl = float(np.median(env[s0:s1][seg_act])) if seg_act.any() else lead
-        g = max(0.5, min(2.0, lead / (lvl + 1e-9))) * (0.72 if L["clash"] > 0.35 else 0.88)
-        ov = ov * ramp[None, :] * g
-        wet = np.stack([convolve(ov[c], ir[c]) for c in range(2)])
-        ov = ov + 0.16 * wet
-        d0 = s0 + off
-        if L["clash"] > 0.2:  # tuck the host vocal ~3 dB while the layer sings
-            ov_env = np.clip(_env(ov.mean(0), sr, 0.15) / (thr * g + 1e-9), 0, 1)
-            out[:, d0:d0 + n] -= 0.29 * stems["vocals"][:, d0:d0 + n] * ov_env[None, :]
-        out[:, d0:d0 + n] += ov
-        if echo:
-            add_pingpong_throw(out, ov[:, -beat_n:].astype(np.float32), d0 + n, A["period_s"], sr=sr)
-        placed += 1
-    return out.astype(np.float32), placed
-
-
-def compose_dj_upgrade(full_st, anchor_off=None, clip_dur=0.0, sr=SR):
-    """The DJ mix: split stems, find the song's beat grid and sections, then layer vocals from elsewhere in the song
-    over sections whose chords they fit, each ending where the host section ends. Returns (audio, layers) or (None, 0)."""
-    if sr != SR or full_st.shape[1] < 45 * sr:  # Demucs works at 44.1 kHz; short songs have nothing to borrow
-        return None, 0
-    stems = separate_stems(full_st, sr)
-    if stems is None:
-        return None, 0
-    A = analyze(full_st, stems, sr)
-    bounds, nov = sections(A)
-    log(f"  tempo {60 / A['period_s']:.1f} BPM, {len(A['bars'])} bars, sections at",
-        [round(float(A["t"][A["bars"][b]]), 1) for b in bounds[:-1]])
-    skip = (anchor_off - 1.5, anchor_off + clip_dur + 1.5) if anchor_off is not None and clip_dur > 0 else None
-    layers = find_layers(A, bounds, skip=skip)
-    for L in layers:
-        log(f"  chosen: host {L['t0']:.1f}-{L['t1']:.1f}s <- vocal from {L['src_t0']:.1f}s  ({L['k']} bars, score {L['score']:.2f})")
-    if not layers:
-        return None, 0
-    return render_layers(full_st, stems, A, layers, sr)
-
-
 # ---------------------------------------------------------------- DJ mix: a person-made remix first
 # The versions that sound best (Say It as the Shlohmo remix, Night Work as a 12M-view layered slowed edit) were made by
 # people, not generated. So the DJ mix is the most-played remix or "overlapped" (song layered with itself) version on
-# YouTube that Shazam confirms is this song, set to the edit's tempo. Only when there is none does the vocal-layer
-# composer above try, and when nothing fits there's no DJ mix.
+# YouTube that Shazam confirms is this song, set to the edit's tempo. When there is none, there's no DJ mix
+# (generated layering was tried and sounded worse than none).
 
 REMIX_RE = re.compile(r"\b(remix|rmx|flip|bootleg|rework|refix|vip|club mix|extended mix|overlap\w*|mashup)\b", re.I)
 NOT_REMIX_RE = re.compile(r"\b(instrumental|karaoke|acapella|a cappella|8d|nightcore|bass ?boost\w*|1 ?hour|hours|"
@@ -1942,8 +1590,8 @@ def remix_speed(remix11, full11, S):
     return max(0.7, min(1.3, S / r if abs(r - 1) <= 0.2 else S))
 
 
-def make_dj_mix(tid, work, rec, clip_dur, target_rms):
-    """Write dj.m4a after the full song: a verified person-made remix if there is one, else layered vocals.
+def make_dj_mix(tid, work, rec, target_rms):
+    """Write dj.m4a after the full song: a verified person-made remix, if YouTube has one.
     Returns the fields to save (which remix, so a rebuild reuses it)."""
     full_p, dj_p = work / "full.m4a", work / "dj.m4a"
     if not full_p.exists() or rec.get("transition") or rec.get("megamix"):
@@ -1981,15 +1629,7 @@ def make_dj_mix(tid, work, rec, clip_dur, target_rms):
     if rec.get("layered") and dj_p.exists():
         return {"djRemix": None, "djLabel": ""}  # the edit's own layering, already rendered
     dj_p.unlink(missing_ok=True)
-    try:
-        y, n = compose_dj_upgrade(load_audio(full_p, SR, 2), anchor_off=rec.get("clipOffset"), clip_dur=clip_dur)
-        if n:
-            encode_m4a(y, dj_p, target_rms)
-            log(f"  DJ mix: {n} vocal layers (no remix found)")
-    except Cancelled:
-        raise
-    except Exception as e:
-        log("  dj mix skipped:", e)
+    log("  no remix found: no DJ mix")
     return {"djRemix": None, "djLabel": ""}
 
 
@@ -3775,7 +3415,7 @@ def process(tid, mode):
             dj = make_dj_extended(tid, work, rec, clip, clip_audio, hit, extra if extra.get("closest") else None)
             if dj:
                 extra = dj
-        dj = make_dj_mix(tid, work, rec | meta | extra, len(clip_audio) / ASR, clip_rms)
+        dj = make_dj_mix(tid, work, rec | meta | extra, clip_rms)
         rec.pop("_track", None)
         rec.pop("_bestMatch", None)
         update(tid, status="done", step=4, stepText=STEPS[4], **(meta | extra | dj))
@@ -4231,18 +3871,14 @@ def selftest():
     wide_st = apply_master_character(stereo_src, {"width": 1.65, "punchDb": 0.0}, sr=ASR)
     mc_w = measure_master_character(wide_st, stereo_src, sr=ASR)
     assert mc_w is not None and mc_w["width"] >= 1.30, mc_w
-    noise_st = np.random.default_rng(11).normal(0, 0.05, (2, 50 * ASR)).astype(np.float32)
-    assert compose_dj_upgrade(noise_st, sr=ASR) == (None, 0)
     assert song_names({"title": "Wine Pon You Reverb Slowed", "artist": "ahleleas",
                        "youtubeTitle": "Doja Cat - Wine Pon You (Lyrics) ft. Konshens"}) == ("Wine Pon You", "Doja Cat")
     assert song_names({"title": "Love Me Harder", "artist": "Ariana Grande & The Weeknd"}) == ("Love Me Harder", "Ariana Grande")
-    clicks = np.zeros(40 * ASR, np.float32)  # beat grid: a 100 BPM click with accents on beat 1
+    clicks = np.zeros(40 * ASR, np.float32)  # tempo: a 100 BPM click with accents on beat 1
     for i in range(64):
         j = int((0.3 + i * 0.6) * ASR)
         clicks[j:j + 200] += (1.0 if i % 4 == 0 else 0.5) * np.hanning(200) * np.sin(np.arange(200) * 0.9)
-    on_c = onset_curve(band_features(clicks))
-    bt_c, steady_c = steady_grid(on_c, track_beats(on_c, tempo_period(on_c)))
-    assert steady_c and abs(np.median(np.diff(bt_c)) * HOP / ASR - 0.6) < 0.01
+    assert abs(bpm_of(clicks) - 100) < 2
     assert "dj" in FILES
     beat_m = estimate_beat_sec(music)
     assert 0.35 <= beat_m <= 0.75, beat_m
