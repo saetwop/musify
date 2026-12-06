@@ -1184,7 +1184,7 @@ function wire() {
   seek.addEventListener("change", () => { $("scrub").classList.remove("dragging"); jump(+seek.value); });
 
   audio.addEventListener("timeupdate", syncPosition);
-  audio.addEventListener("loadedmetadata", syncPosition);
+  audio.addEventListener("loadedmetadata", () => { positionTimer = 0; syncPosition(); }); // new song: give the lock-screen slider its length now
   audio.addEventListener("seeked", () => { positionTimer = 0; syncPosition(); });
   audio.addEventListener("play", renderPlayState);
   audio.addEventListener("pause", renderPlayState);
