@@ -689,9 +689,9 @@ function askName(title, initial, action) {
       v ? done(v) : $("nameInput").focus();
     };
     $("nameForm").onsubmit = $("nameSave").onclick = submit;
-    $("nameInput").onkeydown = (e) => e.key === "Enter" && submit(e);
+    $("nameInput").onkeydown = (e) => { if (e.key === "Enter") submit(e); }; // braces: returning false would block typing
     $("nameCancel").onclick = () => done(null);
-    $("nameSheet").onclick = (e) => e.target.id === "nameSheet" && done(null);
+    $("nameSheet").onclick = (e) => { if (e.target.id === "nameSheet") done(null); };
   });
 }
 
