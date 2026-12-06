@@ -8,7 +8,7 @@ const ms = "mediaSession" in navigator ? navigator.mediaSession : null;
 const STATIONS = ["TikTok", "Identify", "Find", "Match", "Ready"];
 const ACTIVE = new Set(["waiting", "queued", "working", "saving"]);
 const DEFAULTS = { helperUrl: "", capMB: 500, repeat: "one", sort: "added", shuffle: false };
-const VIEWS = { all: "Your songs", full: "Full songs", clip: "Clips only", making: "Being made" };
+const VIEWS = { all: "Your songs", full: "Full songs", clip: "Clips only", making: "Being made", search: "Search" };
 const SORTS = {
   added: ["Recently added", (a, b) => b.addedAt - a.addedAt],
   title: ["A–Z", (a, b) => a.title.localeCompare(b.title)],
@@ -19,7 +19,10 @@ const motionOk = () => !matchMedia("(prefers-reduced-motion: reduce)").matches;
 const S = {
   tracks: [],
   settings: { ...DEFAULTS },
-  filter: "all", // a category above, or "pl:<id>" for a playlist
+  tab: "home", // bottom bar: home | search | playlists
+  homeFilter: "all", // the category chip picked on Home
+  openPl: null, // the playlist open in the Playlists tab
+  filter: "all", // what the song list shows: a category, "pl:<id>", "search", or "none" (playlist overview)
   query: "",
   playlists: [], // [{ id, name, ids: [track ids in order], createdAt }]
   queue: null, // what next/previous walk through: { label, order: [ids as listed], ids: [ids in play order] }
@@ -61,6 +64,8 @@ const byId = (id) => S.tracks.find((t) => t.id === id);
 const playable = (t) => t.hasClip || t.hasFull || (t.streamUrl && Date.now() < (t.streamExpires || 0));
 const playlistOf = (f = S.filter) => (f.startsWith("pl:") ? S.playlists.find((p) => p.id === f.slice(3)) : null);
 const viewName = () => playlistOf()?.name || VIEWS[S.filter] || VIEWS.all;
+// the list follows the tab: Home shows its category, Search everything, Playlists the open playlist (or none)
+const syncFilter = () => (S.filter = S.tab === "home" ? S.homeFilter : S.tab === "search" ? "search" : S.openPl ? `pl:${S.openPl}` : "none");
 const sorted = () => [...S.tracks].sort((SORTS[S.settings.sort] || SORTS.added)[1]);
 // Two kinds of PC work: saving the clip (automatic on share) and making the full song (only when asked).
 const isMaking = (t) => ACTIVE.has(t.status) && t.want === "full";
@@ -175,7 +180,8 @@ function stepText(t) {
 // ---------------------------------------------------------------- library
 
 function visible() {
-  const q = S.query.trim().toLowerCase();
+  if (S.filter === "none") return [];
+  const q = S.filter === "search" ? S.query.trim().toLowerCase() : "";
   const pl = playlistOf();
   if (pl) return pl.ids.map(byId).filter((t) => t && (!q || `${t.title} ${t.artist}`.toLowerCase().includes(q)));
   return sorted().filter((t) => {
@@ -201,7 +207,16 @@ function trackSub(t, isCur) {
 }
 
 function renderLibrary() {
+  syncFilter();
   const list = visible();
+  const { tab } = S;
+  document.querySelectorAll(".tab").forEach((b) => (b.dataset.tab === tab ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
+  $("searchBox").hidden = tab !== "search";
+  $("chips").hidden = tab !== "home";
+  $("plView").hidden = S.filter !== "none";
+  $("plBack").hidden = !(tab === "playlists" && S.openPl);
+  $("tracks").hidden = S.filter === "none";
+  if (S.filter === "none") renderPlaylists();
   const playing = !audio.paused;
   $("tracks").replaceChildren(...list.map((t) => {
     const isCur = t.id === S.currentId;
@@ -214,7 +229,7 @@ function renderLibrary() {
   }));
 
   // "Jump back in": the songs you played last, as big covers
-  const browsing = S.filter === "all" && !S.query.trim();
+  const browsing = tab === "home" && S.filter === "all";
   const recent = [...S.tracks].filter((t) => t.lastPlayed).sort((a, b) => b.lastPlayed - a.lastPlayed).slice(0, 8);
   $("shelf").hidden = !(browsing && recent.length >= 3);
   if (!$("shelf").hidden) {
@@ -231,31 +246,78 @@ function renderLibrary() {
   }
 
   const pl = playlistOf();
-  $("secHead").hidden = !S.tracks.length;
-  $("secName").textContent = viewName();
+  const searching = S.filter === "search";
+  $("secHead").hidden = !S.tracks.length || S.filter === "none";
+  $("secName").textContent = searching ? (S.query.trim() ? "Results" : "All songs") : viewName();
   $("count").textContent = String(list.length);
   $("sortText").textContent = (SORTS[S.settings.sort] || SORTS.added)[0];
   $("sort").hidden = !!pl; // a playlist keeps the order you built it in
   $("plMore").hidden = !pl;
-  $("playRow").hidden = !list.some(playable);
+  $("playRow").hidden = searching || !list.some(playable);
   const counts = { all: S.tracks.length, full: S.tracks.filter((t) => t.hasFull).length,
     clip: S.tracks.filter((t) => !t.hasFull && !isMaking(t)).length, making: S.tracks.filter(isMaking).length };
-  $("plChips").replaceChildren(...S.playlists.map((p) =>
-    h("button", { class: "chip pl", type: "button", "data-filter": `pl:${p.id}` }, p.name)));
   document.querySelectorAll(".chip[data-filter]").forEach((c) => {
-    c.setAttribute("aria-pressed", String(c.dataset.filter === S.filter));
-    const p = playlistOf(c.dataset.filter);
-    c.dataset.count = p ? p.ids.filter(byId).length : counts[c.dataset.filter] || "";
+    c.setAttribute("aria-pressed", String(c.dataset.filter === S.homeFilter));
+    c.dataset.count = counts[c.dataset.filter] || "";
   });
-  $("empty").hidden = S.tracks.length > 0;
+  $("empty").hidden = S.tracks.length > 0 || tab !== "home";
   $("plEmpty").hidden = !(pl && S.tracks.length && !pl.ids.some(byId));
-  $("noResults").hidden = !(S.tracks.length && !list.length && $("plEmpty").hidden);
+  $("noResults").hidden = !(S.tracks.length && !list.length && $("plEmpty").hidden && S.filter !== "none");
 }
 
 function chooseView(f) {
-  S.filter = playlistOf(f) || VIEWS[f] ? f : "all";
+  S.homeFilter = VIEWS[f] ? f : "all";
   renderLibrary();
-  document.querySelector(`.chip[data-filter="${S.filter}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: motionOk() ? "smooth" : "auto" });
+  document.querySelector(`.chip[data-filter="${S.homeFilter}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: motionOk() ? "smooth" : "auto" });
+}
+
+// ---------------------------------------------------------------- tabs
+
+const tabScroll = {};
+function goTab(tab) {
+  if (tab === S.tab) {
+    if (tab === "playlists" && S.openPl) S.openPl = null; // tapping Playlists again goes back to the list
+    else if (tab === "search") $("search").focus();
+    scrollTo({ top: 0, behavior: motionOk() ? "smooth" : "auto" });
+    renderLibrary();
+    return;
+  }
+  tabScroll[S.tab] = scrollY;
+  S.tab = tab;
+  renderLibrary();
+  scrollTo(0, tabScroll[tab] || 0);
+  if (tab === "search") $("search").focus(); // inside the tap, so iOS raises the keyboard
+}
+
+function openPlaylist(id) {
+  if (S.tab !== "playlists") tabScroll[S.tab] = scrollY;
+  S.tab = "playlists";
+  S.openPl = id;
+  renderLibrary();
+  scrollTo(0, 0);
+}
+
+/** A playlist's cover: four of its songs as a mosaic, one song's art, or an empty tile. */
+function playlistCover(songs) {
+  if (songs.length >= 4) return h("span", { class: "pl-cover mosaic", "aria-hidden": "true" }, songs.slice(0, 4).map((t) => artEl(t, "art-q")));
+  if (songs.length) return h("span", { class: "pl-cover", "aria-hidden": "true" }, artEl(songs[0], "art-q"));
+  return h("span", { class: "pl-cover", "aria-hidden": "true" }, icon("list"));
+}
+
+function renderPlaylists() {
+  $("plCount").textContent = S.playlists.length ? String(S.playlists.length) : "";
+  $("plList").replaceChildren(
+    h("li", {}, h("button", { class: "pl-row", type: "button", onclick: () => newPlaylist() },
+      h("span", { class: "pl-cover new", "aria-hidden": "true" }, icon("plus")),
+      h("span", { class: "track-text" }, h("span", { class: "track-title" }, "New playlist"),
+        h("span", { class: "track-sub" }, "Group songs your way")))),
+    ...S.playlists.map((p) => {
+      const songs = p.ids.map(byId).filter(Boolean);
+      return h("li", {}, h("button", { class: "pl-row", type: "button", onclick: () => openPlaylist(p.id) },
+        playlistCover(songs),
+        h("span", { class: "track-text" }, h("span", { class: "track-title" }, p.name),
+          h("span", { class: "track-sub" }, `${songs.length} song${songs.length === 1 ? "" : "s"}`))));
+    }));
 }
 
 function renderPc() {
@@ -705,7 +767,7 @@ async function newPlaylist(withTrack) {
     toast(`Added to ${name}`);
     renderLibrary();
   } else {
-    chooseView(`pl:${p.id}`);
+    openPlaylist(p.id);
     openPicker(p); // a new playlist starts by picking its songs
   }
 }
@@ -740,7 +802,8 @@ function playlistMenu(p) {
       { label: "Delete playlist", icon: "trash", danger: true, run: async () => {
         S.playlists = S.playlists.filter((x) => x !== p);
         await savePlaylists();
-        chooseView("all");
+        S.openPl = null;
+        renderLibrary();
         toast("Playlist deleted");
       } },
     ]) },
@@ -1044,9 +1107,13 @@ function wire() {
   $("search").addEventListener("input", (e) => { S.query = e.target.value; renderLibrary(); });
   $("chips").addEventListener("click", (e) => {
     const c = e.target.closest(".chip");
-    if (c?.id === "newPl") newPlaylist();
-    else if (c) chooseView(c.dataset.filter);
+    if (c) chooseView(c.dataset.filter);
   });
+  $("tabbar").addEventListener("click", (e) => {
+    const b = e.target.closest(".tab");
+    if (b) goTab(b.dataset.tab);
+  });
+  $("plBack").addEventListener("click", () => { S.openPl = null; renderLibrary(); scrollTo(0, 0); });
   $("playAll").addEventListener("click", () => playView(false));
   $("shuffleAll").addEventListener("click", () => playView(true));
   $("plMore").addEventListener("click", () => playlistOf() && playlistMenu(playlistOf()));

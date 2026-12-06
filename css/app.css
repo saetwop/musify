@@ -22,6 +22,7 @@
   --out: cubic-bezier(0.16, 1, 0.3, 1);
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-t: env(safe-area-inset-top, 0px);
+  --tabbar: calc(62px + var(--safe-b)); /* bottom tab bar, home indicator included */
   color-scheme: dark;
   transition: --aura 900ms var(--out), --aura2 900ms var(--out);
 }
@@ -69,7 +70,7 @@ svg { width: 24px; height: 24px; display: block; }
 .library {
   position: relative; z-index: 1;
   max-width: 600px; margin: 0 auto;
-  padding: calc(18px + var(--safe-t)) 20px calc(128px + var(--safe-b));
+  padding: calc(18px + var(--safe-t)) 20px calc(var(--tabbar) + 104px);
 }
 .top {
   position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 10px; min-height: 48px;
@@ -128,14 +129,7 @@ svg { width: 24px; height: 24px; display: block; }
 .chip[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: transparent; }
 .chip:not([data-count=""])::after { content: attr(data-count); margin-left: 7px; font-variant-numeric: tabular-nums; opacity: 0.55; }
 .chip[data-filter="all"]::after { content: none; }
-.chip-sep { flex: none; width: 1px; margin: 7px 2px; background: var(--line); }
-.pl-chips { display: contents; }
-.chip.pl { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chip.new {
-  display: inline-flex; align-items: center; gap: 6px; padding: 0 14px 0 11px;
-  background: transparent; border-style: dashed; border-color: rgb(255 255 255 / 0.2); color: var(--soft);
-}
-.chip.new svg { width: 16px; height: 16px; }
+
 
 /* ---------- shelf: jump back in ---------- */
 .sec-title { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -0.02em; }
@@ -276,7 +270,7 @@ svg { width: 24px; height: 24px; display: block; }
 
 /* ---------- floating mini player (frosted pill) ---------- */
 .mini {
-  position: fixed; z-index: 20; left: 12px; right: 12px; bottom: calc(12px + var(--safe-b));
+  position: fixed; z-index: 20; left: 12px; right: 12px; bottom: calc(var(--tabbar) + 8px);
   max-width: 576px; margin: 0 auto;
   display: flex; align-items: center; gap: 8px; height: 64px; padding: 0 8px 0 10px;
   border-radius: 999px; overflow: hidden;
@@ -301,6 +295,54 @@ svg { width: 24px; height: 24px; display: block; }
 .mini-play svg { width: 22px; height: 22px; }
 .mini-progress { position: absolute; left: 22px; right: 22px; bottom: 0; height: 2px; background: rgb(255 255 255 / 0.08); }
 .mini-progress span { display: block; height: 100%; width: 0; background: var(--aura); border-radius: 2px; }
+
+/* ---------- tab bar ---------- */
+.tabbar {
+  position: fixed; z-index: 25; left: 0; right: 0; bottom: 0; height: var(--tabbar);
+  display: grid; grid-template-columns: repeat(3, 1fr); align-items: start;
+  padding: 7px max(8px, calc((100vw - 600px) / 2)) var(--safe-b);
+  background: linear-gradient(to bottom, rgb(11 11 14 / 0.74), rgb(11 11 14 / 0.94));
+  -webkit-backdrop-filter: blur(24px) saturate(160%); backdrop-filter: blur(24px) saturate(160%);
+  border-top: 1px solid var(--line);
+}
+.tab {
+  display: grid; justify-items: center; gap: 3px; min-height: 48px;
+  font-size: 11.5px; font-weight: 700; letter-spacing: 0.01em; color: var(--muted);
+  transition: color 220ms;
+}
+.tab-ind {
+  width: 60px; height: 32px; border-radius: 999px; display: grid; place-items: center;
+  transition: background 260ms var(--out), transform 200ms var(--spring);
+}
+.tab:active .tab-ind { transform: scale(0.9); }
+.tab svg { width: 23px; height: 23px; }
+/* the current tab sits in a pill of the song's colour */
+.tab[aria-current="page"] { color: var(--text); }
+.tab[aria-current="page"] .tab-ind { background: color-mix(in srgb, var(--aura) 26%, transparent); color: color-mix(in srgb, var(--aura) 40%, white); }
+
+/* ---------- playlists tab ---------- */
+.pl-view { margin-top: 14px; }
+.pl-view .sec-title { margin-bottom: 8px; }
+.pl-list { list-style: none; margin: 0; padding: 0; }
+.pl-row {
+  width: calc(100% + 20px); display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 14px;
+  padding: 8px 10px; margin: 0 -10px; border-radius: 14px; text-align: left; transition: transform 160ms var(--out);
+}
+.pl-row:active { transform: scale(0.985); }
+.pl-cover {
+  width: 64px; height: 64px; border-radius: 12px; overflow: hidden; display: grid; place-items: center;
+  background: var(--surface-2); color: var(--soft); box-shadow: 0 12px 24px -16px rgb(0 0 0 / 0.9);
+}
+.pl-cover svg { width: 26px; height: 26px; }
+.pl-cover.mosaic { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; place-items: stretch; }
+.pl-cover .art { width: 100%; height: 100%; border-radius: 0; }
+.pl-cover .art .art-glyph svg { width: 50%; height: 50%; }
+.pl-cover.new { background: transparent; box-shadow: inset 0 0 0 1.5px rgb(255 255 255 / 0.18); color: color-mix(in srgb, var(--aura) 45%, white); }
+.back-link {
+  display: inline-flex; align-items: center; gap: 4px; height: 40px; margin: 10px 0 -4px -6px; padding: 0 10px 0 2px;
+  font-size: 15px; font-weight: 700; color: color-mix(in srgb, var(--aura) 45%, white);
+}
+.back-link svg { width: 22px; height: 22px; }
 
 /* ---------- now playing ---------- */
 .np {

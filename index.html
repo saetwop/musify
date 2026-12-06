@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0B0B0E">
 <meta name="color-scheme" content="dark">
+<!-- as a home-screen app: run full screen, with the song's colours under the status bar -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Musify">
 <meta name="description" content="Musify: your TikTok sounds as full songs.">
 <title>Musify</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -39,6 +43,9 @@
     <symbol id="i-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></g></symbol>
     <symbol id="i-list" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h13M4 11.5h13M4 17h7M17.5 14v6M14.5 17h6"/></g></symbol>
     <symbol id="i-edit" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16zM13.5 6.5l4 4"/></g></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z"/></g></symbol>
+    <symbol id="i-library" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="9" width="17" height="11.5" rx="2.5"/><path d="M6 5.75h12M8.5 2.75h7"/><circle cx="12" cy="14.75" r="2.25"/></g></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></g></symbol>
     <symbol id="i-pc" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></g></symbol>
   </defs>
 </svg>
@@ -52,7 +59,7 @@
     <button class="icon-btn" id="openSettings" type="button" aria-label="Settings"><svg><use href="#i-gear"/></svg></button>
   </header>
 
-  <div class="search">
+  <div class="search" id="searchBox" hidden>
     <svg aria-hidden="true"><use href="#i-search"/></svg>
     <input id="search" name="search" type="search" placeholder="Search your songs…" autocomplete="off" aria-label="Search your songs">
   </div>
@@ -62,15 +69,18 @@
     <button class="chip" type="button" data-filter="full" aria-pressed="false">Full songs</button>
     <button class="chip" type="button" data-filter="clip" aria-pressed="false">Clips only</button>
     <button class="chip" type="button" data-filter="making" aria-pressed="false">Being made</button>
-    <span class="chip-sep" aria-hidden="true"></span>
-    <span class="pl-chips" id="plChips"></span>
-    <button class="chip new" id="newPl" type="button"><svg aria-hidden="true"><use href="#i-plus"/></svg>New playlist</button>
   </nav>
 
   <section class="shelf" id="shelf" aria-labelledby="shelfTitle" hidden>
     <h2 class="sec-title" id="shelfTitle">Jump back in</h2>
     <div class="shelf-row" id="shelfRow"></div>
   </section>
+  <!-- playlists tab: every playlist; one opens in place -->
+  <section class="pl-view" id="plView" aria-labelledby="plViewTitle" hidden>
+    <h2 class="sec-title" id="plViewTitle">Playlists <span class="count" id="plCount"></span></h2>
+    <ul class="pl-list" id="plList"></ul>
+  </section>
+  <button class="back-link" id="plBack" type="button" hidden><svg aria-hidden="true"><use href="#i-back"/></svg>Playlists</button>
   <div class="sec-head" id="secHead" hidden>
     <h2 class="sec-title" id="songsTitle"><span id="secName">Your songs</span> <span class="count" id="count"></span></h2>
     <button class="sort" id="sort" type="button" aria-label="Change sort order"><span id="sortText">Recently added</span><svg aria-hidden="true"><use href="#i-down"/></svg></button>
@@ -104,6 +114,13 @@
     <button class="btn ghost" id="plAdd" type="button"><svg aria-hidden="true"><use href="#i-list"/></svg>Add songs</button>
   </div>
 </main>
+
+<!-- tab bar -->
+<nav class="tabbar" id="tabbar" aria-label="Main">
+  <button class="tab" type="button" data-tab="home" aria-current="page"><span class="tab-ind"><svg aria-hidden="true"><use href="#i-home"/></svg></span>Home</button>
+  <button class="tab" type="button" data-tab="search"><span class="tab-ind"><svg aria-hidden="true"><use href="#i-search"/></svg></span>Search</button>
+  <button class="tab" type="button" data-tab="playlists"><span class="tab-ind"><svg aria-hidden="true"><use href="#i-library"/></svg></span>Playlists</button>
+</nav>
 
 <!-- floating mini player -->
 <div class="mini" id="mini" hidden>
