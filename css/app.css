@@ -411,11 +411,16 @@ svg { width: 24px; height: 24px; display: block; }
   display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; border-radius: 12px;
   background: rgb(255 255 255 / 0.06);
 }
+.versions.has-dj { grid-template-columns: 1fr 1fr 1fr; }
 .versions button {
   height: 34px; border-radius: 9px; font-size: 13.5px; font-weight: 700; color: var(--soft);
   transition: background 220ms, color 220ms;
 }
 .versions button[aria-checked="true"] { background: rgb(255 255 255 / 0.14); color: var(--text); }
+.versions button[data-ver="dj"][aria-checked="true"] {
+  background: color-mix(in srgb, var(--aura) 28%, rgb(255 255 255 / 0.10));
+  color: color-mix(in srgb, var(--aura) 32%, white);
+}
 .versions button:disabled { opacity: 0.4; cursor: default; }
 .edit-pill {
   display: inline-flex; align-items: center; max-width: 100%; margin: 12px 0 2px; padding: 6px 12px; border-radius: 999px;

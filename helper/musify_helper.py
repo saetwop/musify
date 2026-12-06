@@ -443,7 +443,8 @@ def estimate_reverb(clip, segment, sr=ASR):
     if scores[best] - scores[0] > 0.01:
         return WETS[best], scores
     cr, wet_est, _, wc = ir_reverb_metrics(clip, segment, sr)
-    if wc >= 0.45 and cr >= 2.0 and wet_est >= 0.12 and scores[1] >= scores[0] - 0.005:
+    cr_rev, _, _, _ = ir_reverb_metrics(segment, clip, sr)
+    if wc >= 0.45 and cr >= 2.0 and wet_est >= 0.12 and scores[1] >= scores[0] - 0.005 and not (cr_rev > max(2.2, cr * 1.25)):
         if cr >= 3.0 and wet_est >= 0.25:
             w = 0.3 if scores[2] >= scores[0] - 0.005 else 0.22
         else:
@@ -489,6 +490,112 @@ def highpass_stereo(x, sr=SR, fc=190.0):
     for c in range(x.shape[0]):
         out[c] = np.fft.irfft(np.fft.rfft(x[c], n_fft) * h, n_fft)[:n]
     return out
+
+
+def _bandpass_mono(x, sr=SR, f_lo=280.0, f_hi=3200.0):
+    """Zero-phase FFT vocal-presence bandpass returning float64 length `len(x)`."""
+    n = len(x)
+    if n <= 0:
+        return x.astype(np.float64)
+    n_fft = 1 << int(math.ceil(math.log2(max(2, n))))
+    f = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    h = (f ** 2 / (f ** 2 + f_lo ** 2)) * (1.0 / (1.0 + (f / f_hi) ** 4))
+    return np.fft.irfft(np.fft.rfft(x.astype(np.float64), n_fft) * h, n_fft)[:n]
+
+
+def _dj_blend_overlay(host_seg, ov_seg, sr=SR, gain=0.88, fade_s=1.2, duck_db=5.5, widen=1.18, hp_fc=200.0):
+    """Studio DJ overlay blend: high-pass overlay bass, widen stereo, and dynamically carve host's Mid vocal pocket."""
+    n = min(host_seg.shape[1], ov_seg.shape[1])
+    if n <= 0:
+        return host_seg
+    h = host_seg[:, :n].astype(np.float64)
+    ov = highpass_stereo(ov_seg[:, :n].astype(np.float64), sr=sr, fc=hp_fc)
+    if widen != 1.0:
+        om, os = 0.5 * (ov[0] + ov[1]), 0.5 * (ov[0] - ov[1])
+        ov = np.stack([om + widen * os, om - widen * os])
+    env = np.ones(n, dtype=np.float64)
+    fn = min(int(fade_s * sr), n // 3)
+    if fn > 0:
+        env[:fn] = 0.5 - 0.5 * np.cos(np.linspace(0, math.pi, fn))
+        env[-fn:] = 0.5 + 0.5 * np.cos(np.linspace(0, math.pi, fn))
+    ov_env = ov * (gain * env[None, :])
+    ov_voc = _bandpass_mono(ov_env.mean(0), sr, 280.0, 3200.0)
+    win = max(16, int(0.070 * sr))
+    pad = win // 2
+    p2 = np.pad(ov_voc ** 2, (pad, win - 1 - pad))
+    cs = np.concatenate([[0.0], np.cumsum(p2)])
+    ov_rms = np.sqrt(np.maximum(0.0, (cs[win:] - cs[:-win]) / win))
+    ref = float(np.percentile(ov_rms, 90)) + 1e-6
+    act = np.clip(ov_rms / ref, 0.0, 1.0)
+    min_g = 10.0 ** (-duck_db / 20.0)
+    duck_g = 1.0 - (1.0 - min_g) * act
+    hm, hs = 0.5 * (h[0] + h[1]), 0.5 * (h[0] - h[1])
+    hm_voc = _bandpass_mono(hm, sr, 280.0, 3200.0)
+    hm_carved = (hm - hm_voc) + hm_voc * duck_g
+    h_carved = np.stack([hm_carved + hs, hm_carved - hs])
+    return (h_carved + ov_env).astype(np.float32)
+
+
+def measure_master_character(clip_st, dry_st, sr=SR):
+    """Detect intentional stereo width or bus compression/punch difference between `clip_st` and aligned `dry_st`."""
+    N = min(clip_st.shape[1], dry_st.shape[1])
+    if N < int(4 * sr):
+        return None
+    w_lock = min(2 * sr, N // 2)
+    idx, wc = fine_lag(clip_st.mean(0)[:w_lock], dry_st.mean(0)[:N], 0, sr=sr, win_s=w_lock / sr, search_ms=120)
+    if wc < 0.35:
+        return None
+    c_seg = clip_st[:, :N - idx].astype(np.float64)
+    d_seg = dry_st[:, idx:N].astype(np.float64)
+    if c_seg.shape[1] < int(4 * sr):
+        return None
+    c_hi = highpass_stereo(c_seg, sr=sr, fc=140.0)
+    d_hi = highpass_stereo(d_seg, sr=sr, fc=140.0)
+    cm, cs = 0.5 * (c_hi[0] + c_hi[1]), 0.5 * (c_hi[0] - c_hi[1])
+    dm, ds = 0.5 * (d_hi[0] + d_hi[1]), 0.5 * (d_hi[0] - d_hi[1])
+    r_c = float(np.sqrt(np.mean(cs ** 2))) / (float(np.sqrt(np.mean(cm ** 2))) + 1e-9)
+    r_d = float(np.sqrt(np.mean(ds ** 2))) / (float(np.sqrt(np.mean(dm ** 2))) + 1e-9)
+    width = 1.0
+    if r_d >= 0.04 and r_c >= 0.02:
+        w_ratio = r_c / r_d
+        if w_ratio >= 1.30 or w_ratio <= 0.65:
+            width = round(max(0.25, min(2.2, w_ratio)), 2)
+    cf_c = 20.0 * math.log10((float(np.percentile(np.abs(c_seg), 98)) + 1e-9) / (float(np.sqrt(np.mean(c_seg ** 2))) + 1e-9))
+    cf_d = 20.0 * math.log10((float(np.percentile(np.abs(d_seg), 98)) + 1e-9) / (float(np.sqrt(np.mean(d_seg ** 2))) + 1e-9))
+    punch_db = cf_d - cf_c
+    punch = round(min(6.0, punch_db), 1) if punch_db >= 2.2 else 0.0
+    return {"width": width, "punchDb": punch} if (width != 1.0 or punch > 0.0) else None
+
+
+def apply_master_character(x_st, char, sr=SR):
+    """Apply measured Mid/Side stereo width (>140 Hz) and bus punch/glue while preserving RMS."""
+    if not char or x_st.shape[1] <= 0:
+        return x_st
+    out = x_st.astype(np.float64).copy()
+    in_rms = float(np.sqrt(np.mean(out ** 2))) or 1.0
+    w = float(char.get("width") or 1.0)
+    if abs(w - 1.0) >= 0.05:
+        hi = highpass_stereo(out, sr=sr, fc=140.0)
+        lo = out - hi
+        hm, hs = 0.5 * (hi[0] + hi[1]), 0.5 * (hi[0] - hi[1])
+        out = lo + np.stack([hm + w * hs, hm - w * hs])
+    punch_db = float(char.get("punchDb") or 0.0)
+    if punch_db >= 1.5:
+        win = max(16, int(0.025 * sr))
+        pad = win // 2
+        m2 = np.pad(out.mean(0) ** 2, (pad, win - 1 - pad))
+        cs = np.concatenate([[0.0], np.cumsum(m2)])
+        env = np.sqrt(np.maximum(0.0, (cs[win:] - cs[:-win]) / win))
+        thr = max(0.5 * in_rms, float(np.percentile(env, 70)))
+        ratio = 1.0 + 0.35 * min(6.0, punch_db)
+        over = np.maximum(1.0, env / (thr + 1e-9))
+        comp_g = over ** (1.0 / ratio - 1.0)
+        out *= comp_g[None, :]
+        sat_mix = 0.35 * min(6.0, punch_db) / 6.0
+        lim = 2.2 * in_rms
+        out = (1.0 - sat_mix) * out + sat_mix * (np.tanh(out / lim) * lim)
+    out_rms = float(np.sqrt(np.mean(out ** 2))) or 1.0
+    return (out * (in_rms / out_rms)).astype(np.float32)
 
 
 def apply_eq_tilt(x, eq_tilt, sr=SR):
@@ -703,6 +810,12 @@ def extract_filter_ir(clip_st, full_st, off, sr=SR):
         lags.append(idx_l - pos)
     drift = abs(lags[-1] - lags[0])
     if drift > max(8, int(0.0005 * sr)):
+        return None
+    c_asr = _downsample_to_asr(clip.mean(0), sr)
+    d_asr = _downsample_to_asr(dry.mean(0), sr)
+    cr_fwd, _, _, wc_ir = ir_reverb_metrics(c_asr, d_asr, sr=ASR)
+    cr_rev, _, _, _ = ir_reverb_metrics(d_asr, c_asr, sr=ASR)
+    if wc_ir >= 0.35 and cr_rev > max(2.2, cr_fwd * 1.25):
         return None
 
     half = n // 2
@@ -1051,23 +1164,20 @@ def mix_layered(orig_st, placements, sr=SR, wet=0.0, anchor_fade_in=0.35, eq_til
         if i_dst < 0 or i_src < 0 or n_seg <= sr:
             continue
         ov = orig_st[:, i_src:i_src + n_seg].astype(np.float64)
-        if p.get("anchor"):
-            fade_in, fade_out = int(anchor_fade_in * sr), int(1.1 * sr)
-        else:
-            ov = highpass_stereo(ov, sr=sr, fc=190.0)
-            fade_in, fade_out = int(1.2 * sr), int(1.5 * sr)
-        env = np.ones(n_seg, dtype=np.float64)
-        fi, fo = min(fade_in, n_seg // 3), min(fade_out, n_seg // 3)
-        if fi > 0:
-            env[:fi] = 0.5 - 0.5 * np.cos(np.linspace(0, math.pi, fi))
-        if fo > 0:
-            env[-fo:] = 0.5 + 0.5 * np.cos(np.linspace(0, math.pi, fo))
         g = float(p["gain"])
         if p.get("anchor"):
+            fade_in, fade_out = int(anchor_fade_in * sr), int(1.1 * sr)
+            env = np.ones(n_seg, dtype=np.float64)
+            fi, fo = min(fade_in, n_seg // 3), min(fade_out, n_seg // 3)
+            if fi > 0:
+                env[:fi] = 0.5 - 0.5 * np.cos(np.linspace(0, math.pi, fi))
+            if fo > 0:
+                env[-fo:] = 0.5 + 0.5 * np.cos(np.linspace(0, math.pi, fo))
             out[:, i_dst:i_dst + n_seg] = out[:, i_dst:i_dst + n_seg] + g * env[None, :] * ov
         else:
-            comp = 1.0 / np.sqrt(1.0 + (0.65 * g * env) ** 2)
-            out[:, i_dst:i_dst + n_seg] = (out[:, i_dst:i_dst + n_seg] + g * env[None, :] * ov) * comp[None, :]
+            out[:, i_dst:i_dst + n_seg] = _dj_blend_overlay(
+                out[:, i_dst:i_dst + n_seg], ov, sr=sr, gain=g, fade_s=1.3, duck_db=4.5, widen=1.15, hp_fc=190.0
+            )
     if wet > 0:
         ir = make_ir(sr)
         out = out + wet * np.stack([convolve(out[c], ir[c]) for c in range(2)])
@@ -1296,8 +1406,8 @@ def extract_clip_residual(clip_st, dry_st, sr=SR):
     return {"kind": "accomp", "audio": highpass_stereo(res, sr=sr, fc=160.0).astype(np.float32)}
 
 
-def apply_residual_artistry(full_st, orig11, residual_info, anchor_off, clip_dur, sr=SR):
-    """Apply extracted SFX bursts or instrumental accompaniment to compatible spots in `full_st`."""
+def apply_residual_artistry(full_st, orig11, residual_info, anchor_off, clip_dur, sr=SR, include_anchor=False):
+    """Apply extracted SFX bursts or instrumental accompaniment with beat-lock & vocal-pocket carving."""
     if not residual_info:
         return full_st, 0
     out = full_st.astype(np.float64).copy()
@@ -1307,10 +1417,18 @@ def apply_residual_artistry(full_st, orig11, residual_info, anchor_off, clip_dur
     added = 0
 
     if residual_info["kind"] == "sfx":
+        if include_anchor and anchor_off is not None:
+            for ev in residual_info["events"]:
+                i_anc = int(round((anchor_off + ev["tClip"]) * sr))
+                ev_a = ev["audio"]
+                n_ev = min(ev_a.shape[1], out.shape[1] - i_anc)
+                if i_anc >= 0 and n_ev > int(0.1 * sr):
+                    out[:, i_anc:i_anc + n_ev] += 0.95 * ev_a[:, :n_ev]
         ob = onset_curve(fb)
         n_fft = 1 << int(math.ceil(math.log2(max(2, len(ob) * 2))))
         ob_fft = np.fft.rfft(ob, n_fft)
         w3 = int(3.0 * ASR / hop)
+        placed_t = []
         for ev in residual_info["events"]:
             t_host = anchor_off + ev["tClip"]
             ks = max(0, min(fb.shape[1] - w3, int(round((t_host - 1.0) * ASR / hop))))
@@ -1335,67 +1453,298 @@ def apply_residual_artistry(full_st, orig11, residual_info, anchor_off, clip_dur
                     continue
                 if k + w3 <= fb.shape[1] and correlation(fa, fb[:, k:k + w3]) >= 0.72:
                     placed.append(k)
+                    placed_t.append(t_cand)
                     i_dst = int(round(t_cand * sr))
                     ev_a = ev["audio"]
                     n_ev = min(ev_a.shape[1], out.shape[1] - i_dst)
                     if i_dst >= 0 and n_ev > int(0.1 * sr):
                         out[:, i_dst:i_dst + n_ev] += 0.85 * ev_a[:, :n_ev]
                         added += 1
+        # Musical drop-detector fallback when fewer than 2 identical spots were found
+        if len(placed_t) < 2 and residual_info["events"] and len(orig11) > int(12 * ASR):
+            top_ev = residual_info["events"][0]["audio"]
+            w_drop = int(1.5 * ASR)
+            drop_cands = []
+            for t_d in np.arange(8.0, song_dur - 4.0, 0.5):
+                if anchor_off - 2.0 <= t_d <= anchor_off + clip_dur + 2.0:
+                    continue
+                if any(abs(t_d - pt) < 12.0 for pt in placed_t):
+                    continue
+                i_d = int(t_d * ASR)
+                pre_rms = float(np.sqrt(np.mean(orig11[max(0, i_d - w_drop):i_d] ** 2))) + 1e-9
+                post_rms = float(np.sqrt(np.mean(orig11[i_d:min(len(orig11), i_d + w_drop)] ** 2)))
+                if post_rms / pre_rms >= 1.75:
+                    drop_cands.append((post_rms / pre_rms, float(t_d)))
+            for _, t_d in sorted(drop_cands, reverse=True):
+                if len(placed_t) >= 4:
+                    break
+                if any(abs(t_d - pt) < 12.0 for pt in placed_t):
+                    continue
+                placed_t.append(t_d)
+                i_dst = int(round(t_d * sr))
+                n_ev = min(top_ev.shape[1], out.shape[1] - i_dst)
+                if i_dst >= 0 and n_ev > int(0.1 * sr):
+                    out[:, i_dst:i_dst + n_ev] += 0.80 * top_ev[:, :n_ev]
+                    added += 1
         return out.astype(np.float32), added
 
     if residual_info["kind"] == "accomp":
         acc_st = residual_info["audio"]
         n_acc = acc_st.shape[1]
         dur_acc = n_acc / sr
-        ratio = max(1, int(round(sr / ASR)))
         ch = chroma_features(orig11)
         ka = max(0, int(round(anchor_off * ASR / hop)))
         mf = int(round(dur_acc * ASR / hop))
         if ka + mf > min(fb.shape[1], ch.shape[1]):
             return full_st, 0
-        fa, ca = fb[:, ka:ka + mf], ch[:, ka:ka + mf]
-        ob = onset_curve(fb)
-        oa = onset_curve(fa)
-        n_fft = 1 << int(math.ceil(math.log2(max(2, len(ob) * 2))))
-        cc = np.fft.irfft(np.fft.rfft(ob, n_fft) * np.conj(np.fft.rfft(oa, n_fft)), n_fft)[: len(ob) - len(oa) + 1]
-        med = float(np.median(np.abs(cc))) + 1e-9
-        anch_rms = float(np.sqrt(np.mean(orig11[int(anchor_off * ASR): int((anchor_off + dur_acc) * ASR)] ** 2))) + 1e-9
-        q_len = max(1, mf // 4)
-        min_sep = int(10.0 * ASR / hop)
-        chosen_t = []
-        for k in np.argsort(cc)[::-1]:
-            if len(chosen_t) >= 3:
-                break
-            if float(cc[k]) / med < 5.5:
-                break
-            k = int(k)
-            t = k * hop / ASR
-            if t < 18.0 or t + dur_acc > song_dur - 1.5:
-                continue
-            if not (t + dur_acc + 2.0 <= anchor_off or t >= anchor_off + clip_dur + 2.0):
-                continue
-            if any(abs(t - pt) < dur_acc + 10.0 for pt in chosen_t):
-                continue
-            if k + mf > min(fb.shape[1], ch.shape[1]):
-                continue
-            cdst = ch[:, k:k + mf]
-            q_ch = [float(np.mean(np.sum(ca[:, i * q_len:(i + 1) * q_len] * cdst[:, i * q_len:(i + 1) * q_len], axis=0))) for i in range(4)]
-            mean_ch = float(np.mean(q_ch))
-            host_rms = float(np.sqrt(np.mean(orig11[int(t * ASR): int((t + dur_acc) * ASR)] ** 2)))
-            if min(q_ch) >= 0.74 and mean_ch >= 0.78 and host_rms / anch_rms >= 0.45:
-                chosen_t.append(t)
+
+        if include_anchor and anchor_off is not None:
+            i_anc_dst = int(round(anchor_off * sr))
+            n_a = min(n_acc, out.shape[1] - i_anc_dst)
+            if i_anc_dst >= 0 and n_a > sr:
+                out[:, i_anc_dst:i_anc_dst + n_a] = _dj_blend_overlay(
+                    out[:, i_anc_dst:i_anc_dst + n_a], acc_st[:, :n_a], sr=sr,
+                    gain=1.0, fade_s=0.35, duck_db=0.0, widen=1.0, hp_fc=160.0,
+                )
+
+        # Precompute Mid vocal-band signal for vocal-clash awareness & beat-lock anchor
+        full_mid = 0.5 * (full_st[0] + full_st[1])
+        full_voc = _bandpass_mono(full_mid, sr, 300.0, 3000.0)
+        acc_mid = 0.5 * (acc_st[0] + acc_st[1])
+        ov_vr = float(np.sqrt(np.mean(_bandpass_mono(acc_mid, sr, 300.0, 3000.0) ** 2))) / (float(np.sqrt(np.mean(acc_mid ** 2))) + 1e-9)
+        i_anc = max(0, int(round(anchor_off * sr)))
+        orig_anc = full_mid[i_anc:min(len(full_mid), i_anc + min(4 * sr, n_acc))]
+
+        def _host_vr(t_sec, d_sec):
+            s = max(0, int(t_sec * sr))
+            e = min(len(full_mid), s + int(d_sec * sr))
+            if e - s < sr:
+                return 0.40
+            return float(np.sqrt(np.mean(full_voc[s:e] ** 2))) / (float(np.sqrt(np.mean(full_mid[s:e] ** 2))) + 1e-9)
+
+        def _search_and_blend(ov_chunk, ka_c, mf_c, min_q, min_mean, min_t, max_spots, chosen_t):
+            nonlocal added
+            n_ov = ov_chunk.shape[1]
+            dur_c = n_ov / sr
+            fa, ca = fb[:, ka_c:ka_c + mf_c], ch[:, ka_c:ka_c + mf_c]
+            ob = onset_curve(fb)
+            oa = onset_curve(fa)
+            n_fft = 1 << int(math.ceil(math.log2(max(2, len(ob) * 2))))
+            cc = np.fft.irfft(np.fft.rfft(ob, n_fft) * np.conj(np.fft.rfft(oa, n_fft)), n_fft)[: len(ob) - len(oa) + 1]
+            med = float(np.median(np.abs(cc))) + 1e-9
+            anch_rms = float(np.sqrt(np.mean(orig11[int(anchor_off * ASR): min(len(orig11), int((anchor_off + dur_c) * ASR))] ** 2))) + 1e-9
+            q_len = max(1, mf_c // 4)
+            cands = []
+            for k in np.argsort(cc)[::-1]:
+                if len(cands) >= 24:
+                    break
+                if float(cc[k]) / med < 5.0:
+                    break
+                k = int(k)
+                t = k * hop / ASR
+                if t < min_t or t + dur_c > song_dur - 1.5:
+                    continue
+                if not (t + dur_c + 2.0 <= anchor_off or t >= anchor_off + clip_dur + 2.0):
+                    continue
+                if k + mf_c > min(fb.shape[1], ch.shape[1]):
+                    continue
+                cdst = ch[:, k:k + mf_c]
+                q_ch = [float(np.mean(np.sum(ca[:, i * q_len:(i + 1) * q_len] * cdst[:, i * q_len:(i + 1) * q_len], axis=0))) for i in range(4)]
+                mean_ch = float(np.mean(q_ch))
+                host_rms = float(np.sqrt(np.mean(orig11[int(t * ASR): min(len(orig11), int((t + dur_c) * ASR))] ** 2)))
+                if min(q_ch) >= min_q and mean_ch >= min_mean and host_rms / anch_rms >= 0.45:
+                    hvr = _host_vr(t, dur_c)
+                    clash_pen = 0.35 * max(0.0, hvr - 0.25) if ov_vr >= 0.35 else 0.0
+                    cands.append((mean_ch - clash_pen, t, hvr))
+            for _, t, hvr in sorted(cands, reverse=True):
+                if len(chosen_t) >= max_spots:
+                    break
+                if any(abs(t - pt) < dur_c + 6.0 for pt in chosen_t):
+                    continue
                 i_dst = int(round(t * sr))
-                n_seg = min(n_acc, out.shape[1] - i_dst)
+                if len(orig_anc) >= sr:
+                    idx_lk, wc_lk = fine_lag(orig_anc[:min(2 * sr, len(orig_anc))], full_mid, i_dst,
+                                             sr=sr, win_s=min(2.0, len(orig_anc) / sr), search_ms=140)
+                    if wc_lk > 0.15 and 0 <= idx_lk < out.shape[1] - sr:
+                        i_dst = idx_lk
+                n_seg = min(n_ov, out.shape[1] - i_dst)
                 if n_seg > sr:
-                    env = np.ones(n_seg, dtype=np.float64)
-                    f_n = min(int(1.2 * sr), n_seg // 3)
-                    env[:f_n] = 0.5 - 0.5 * np.cos(np.linspace(0, math.pi, f_n))
-                    env[-f_n:] = 0.5 + 0.5 * np.cos(np.linspace(0, math.pi, f_n))
-                    comp = 1.0 / np.sqrt(1.0 + (0.55 * env) ** 2)
-                    out[:, i_dst:i_dst + n_seg] = (out[:, i_dst:i_dst + n_seg] + env[None, :] * acc_st[:, :n_seg]) * comp[None, :]
+                    chosen_t.append(t)
+                    g_dj = 0.90 if hvr < 0.32 else (0.78 if hvr < 0.45 else 0.68)
+                    out[:, i_dst:i_dst + n_seg] = _dj_blend_overlay(
+                        out[:, i_dst:i_dst + n_seg], ov_chunk[:, :n_seg], sr=sr,
+                        gain=g_dj, fade_s=1.2, duck_db=5.8, widen=1.18, hp_fc=200.0,
+                    )
                     added += 1
+
+        chosen_t = []
+        _search_and_blend(acc_st, ka, mf, 0.74, 0.78, 18.0, 3, chosen_t)
+
+        # Phrase-level fallback: extract the cleanest tonal phrase if full-clip span placed < 2 spots
+        if len(chosen_t) < 2 and dur_acc >= 8.0:
+            phrase_dur = min(7.0, dur_acc * 0.5)
+            n_phr = int(round(phrase_dur * sr))
+            mf_p = max(4, int(round(phrase_dur * ASR / hop)))
+            ch_res = chroma_features(acc_mid[::max(1, int(round(sr / ASR)))])
+            best_p = (0.0, 0)
+            for t_p in np.arange(0.0, max(0.1, dur_acc - phrase_dur) + 0.01, 1.0):
+                i_p = int(round(t_p * sr))
+                kp = int(round(t_p * ASR / hop))
+                if i_p + n_phr <= n_acc and kp + mf_p <= ch_res.shape[1]:
+                    sc_p = float(np.mean(np.max(ch_res[:, kp:kp + mf_p], axis=0))) * float(np.sqrt(np.mean(acc_mid[i_p:i_p + n_phr] ** 2)))
+                    if sc_p > best_p[0]:
+                        best_p = (sc_p, i_p)
+            i_p = best_p[1]
+            ka_p = ka + int(round((i_p / sr) * ASR / hop))
+            if ka_p + mf_p <= min(fb.shape[1], ch.shape[1]):
+                _search_and_blend(acc_st[:, i_p:i_p + n_phr], ka_p, mf_p, 0.72, 0.78, 10.0, 4, chosen_t)
+
         return out.astype(np.float32), added
     return full_st, 0
+
+
+def find_dj_layer_pairs(full_st, orig11, sr=SR, dur_m=12.0, max_pairs=4, skip_range=None):
+    """Discover genuinely harmonious, beat-locked, low-vocal-clash Verse×Chorus layer pairs."""
+    fb = band_features(orig11)
+    ch = chroma_features(orig11)
+    ob = onset_curve(fb)
+    hop = 256
+    song_dur = len(orig11) / ASR
+    if song_dur < 45.0:
+        return []
+    mf = int(round(dur_m * ASR / hop))
+    n_fr = min(fb.shape[1], ch.shape[1])
+    if n_fr < mf + 40:
+        return []
+    n_fft = 1 << int(math.ceil(math.log2(max(2, len(ob) * 2))))
+    ob_fft = np.fft.rfft(ob, n_fft)
+
+    full_mid = 0.5 * (full_st[0] + full_st[1])
+    full_voc = _bandpass_mono(full_mid, sr, 300.0, 3000.0)
+
+    def sec_stats(t_s):
+        i0 = max(0, int(t_s * sr))
+        i1 = min(len(full_mid), i0 + int(dur_m * sr))
+        if i1 - i0 < sr:
+            return 0.0, 0.5
+        rms = float(np.sqrt(np.mean(full_mid[i0:i1] ** 2)))
+        vr = float(np.sqrt(np.mean(full_voc[i0:i1] ** 2))) / (rms + 1e-9)
+        return rms, vr
+
+    step_s = max(6.0, min(12.0, song_dur / 24.0))
+    src_cands = []
+    for t_src in np.arange(14.0, song_dur - dur_m - 6.0, step_s):
+        ks = int(round(float(t_src) * ASR / hop))
+        if ks + mf > n_fr:
+            continue
+        rms, vr = sec_stats(float(t_src))
+        tonal = float(np.mean(np.max(ch[:, ks:ks + mf], axis=0)))
+        src_cands.append((rms * tonal, float(t_src), rms, vr))
+    if not src_cands:
+        return []
+    med_rms = float(np.median([x[2] for x in src_cands])) + 1e-9
+    src_cands.sort(reverse=True)
+    top_srcs = []
+    for sc, ts, rms, vr in src_cands:
+        if rms < 0.85 * med_rms:
+            continue
+        if all(abs(ts - x[1]) >= dur_m * 0.8 for x in top_srcs):
+            top_srcs.append((sc, ts, rms, vr))
+        if len(top_srcs) >= 8:
+            break
+
+    q_len = max(1, mf // 4)
+    min_sep = int(6.0 * ASR / hop)
+    raw_pairs = []
+    for _, src_t, src_rms, src_vr in top_srcs:
+        ks = int(round(src_t * ASR / hop))
+        fa, ca = fb[:, ks:ks + mf], ch[:, ks:ks + mf]
+        oa = onset_curve(fa)
+        cc = np.fft.irfft(ob_fft * np.conj(np.fft.rfft(oa, n_fft)), n_fft)[:len(ob) - len(oa) + 1]
+        med = float(np.median(np.abs(cc))) + 1e-9
+        seen_k = []
+        for k in np.argsort(cc)[::-1]:
+            if len(seen_k) >= 16:
+                break
+            conf = float(cc[k]) / med
+            if conf < 6.5:
+                break
+            k = int(k)
+            if any(abs(k - pk) < min_sep for pk in seen_k):
+                continue
+            if k + mf > n_fr:
+                continue
+            dst_t = k * hop / ASR
+            if dst_t < 10.0 or dst_t + dur_m > song_dur - 2.0:
+                continue
+            if abs(dst_t - src_t) < dur_m + 6.0:
+                continue
+            if skip_range and not (dst_t + dur_m <= skip_range[0] or dst_t >= skip_range[1]):
+                continue
+            seen_k.append(k)
+            fdst, cdst = fb[:, k:k + mf], ch[:, k:k + mf]
+            b_corr = correlation(fa, fdst)
+            if not (0.28 <= b_corr <= 0.72):
+                continue
+            bass_c = correlation(fa[:6], fdst[:6])
+            c_cos = float(np.mean(np.sum(ca * cdst, axis=0)))
+            q_ch = [float(np.mean(np.sum(ca[:, i * q_len:(i + 1) * q_len] * cdst[:, i * q_len:(i + 1) * q_len], axis=0))) for i in range(4)]
+            q_ba = [correlation(fa[:6, i * q_len:(i + 1) * q_len], fdst[:6, i * q_len:(i + 1) * q_len]) for i in range(4)]
+            min_ch, min_ba = min(q_ch), min(q_ba)
+            if min_ch < 0.78 or c_cos < 0.83 or min_ba < 0.35 or bass_c < 0.48:
+                continue
+            dst_rms, dst_vr = sec_stats(dst_t)
+            if dst_rms < 0.50 * med_rms:
+                continue
+            clash_pen = 0.40 * max(0.0, dst_vr - 0.30)
+            nov = 1.0 - abs(b_corr - 0.50) / 0.25
+            i_src = int(round(src_t * sr))
+            i_dst = int(round(dst_t * sr))
+            idx_lk, wc = fine_lag(full_mid[i_src:i_src + min(2 * sr, len(full_mid) - i_src)], full_mid, i_dst,
+                                  sr=sr, win_s=2.0, search_ms=100)
+            if wc < 0.14:
+                continue
+            score = 0.40 * min_ch + 0.25 * c_cos + 0.20 * bass_c + 0.15 * nov - clash_pen
+            if score >= 0.72:
+                raw_pairs.append({
+                    "score": round(score, 4), "t": round(idx_lk / sr, 3), "srcT": round(src_t, 3),
+                    "dur": dur_m, "dst_vr": round(dst_vr, 3),
+                })
+
+    chosen = []
+    for p in sorted(raw_pairs, key=lambda x: x["score"], reverse=True):
+        if len(chosen) >= max_pairs:
+            break
+        if any(abs(p["t"] - q["t"]) < dur_m + 18.0 for q in chosen):
+            continue
+        chosen.append(p)
+    chosen.sort(key=lambda x: x["t"])
+    return chosen
+
+
+def compose_dj_upgrade(full_st, orig11, sr=SR, anchor_off=None, clip_dur=0.0, max_pairs=4):
+    """Build a DJ-upgraded mix by layering harmonious, beat-locked verse×chorus moments when they sound good."""
+    song_dur = len(orig11) / ASR
+    skip_range = (
+        (anchor_off - 1.5, anchor_off + clip_dur + 1.5)
+        if anchor_off is not None and clip_dur > 0 and clip_dur < song_dur * 0.55
+        else None
+    )
+    pairs = find_dj_layer_pairs(full_st, orig11, sr=sr, dur_m=12.0, max_pairs=max_pairs, skip_range=skip_range)
+    if not pairs:
+        return None, 0
+    out = full_st.astype(np.float32).copy()
+    for p in pairs:
+        i_d = int(round(p["t"] * sr))
+        i_s = int(round(p["srcT"] * sr))
+        n = min(int(round(p["dur"] * sr)), out.shape[1] - i_d, full_st.shape[1] - i_s)
+        if i_d >= 0 and i_s >= 0 and n > sr:
+            g_dj = 0.82 if p["dst_vr"] < 0.34 else 0.72
+            out[:, i_d:i_d + n] = _dj_blend_overlay(
+                out[:, i_d:i_d + n], full_st[:, i_s:i_s + n], sr=sr,
+                gain=g_dj, fade_s=1.6, duck_db=5.0, widen=1.22, hp_fc=210.0,
+            )
+    return out, len(pairs)
 
 
 # ---------------------------------------------------------------- outside services
@@ -1746,6 +2095,30 @@ NON_MUSIC_RE = re.compile(
     r"\b(trailer|gameplay|walkthrough|character\s+analysis|lore|unboxing|podcast|snl|benchmark|boss\s+fight|reaction|episode|tutorial)\b",
     re.I,
 )
+BOOTLEG_EDIT_RE = re.compile(
+    r"\b(super\s+slowed|ultra\s+slowed|slowed(\s+down)?|sped\s+up|speed\s+up|reverb(ed)?|nightcore)\b",
+    re.I,
+)
+
+
+def clean_base_title(title):
+    """Strip slowed/sped-up/reverb bootleg tags from a track title to find its clean master."""
+    s = BOOTLEG_EDIT_RE.sub(" ", title or "")
+    s = re.sub(r"[\(\[]\s*[+&/\-\s]*[\)\]]", " ", s)
+    s = re.sub(r"(^|\s)[+&/]+(\s|$)", " ", s)
+    return re.sub(r"\s+", " ", s).strip(" -+&/")
+
+
+def is_respeed_bootleg(title, speed):
+    """True when re-speeding a slowed+reverb/sped-up bootleg instead of using the clean master."""
+    if not title or re.search(r"\b(remix|mashup|instrumental|guitar|piano|acoustic|live|cover)\b", title, re.I):
+        return False
+    tl = title.lower()
+    if ("slowed" in tl or "reverb" in tl) and speed > 1.08:
+        return True
+    if ("sped up" in tl or "speed up" in tl or "nightcore" in tl) and speed < 0.92:
+        return True
+    return False
 
 
 def is_loop_upload(title, track=None):
@@ -1849,7 +2222,10 @@ def verify_source(src, track, work, score):
     t, m = res.get("track"), (res.get("matches") or [{}])[0]
     if not t:
         return score >= 4  # Shazam missed the slice; trust a strong search hit (official channel, right length)
-    same = t.get("key") == track.get("key") or norm(t.get("title")) == norm(track.get("title"))
+    same = (t.get("key") == track.get("key")
+            or norm(t.get("title")) == norm(track.get("title"))
+            or (bool(clean_base_title(track.get("title")))
+                and norm(clean_base_title(t.get("title"))) == norm(clean_base_title(track.get("title")))))
     return same and abs(m.get("frequencyskew") or 0) < 0.02
 
 
@@ -1897,8 +2273,8 @@ def encode_m4a(x, out, target_rms, ref_slice=None):
          str(out)], data=x.T.tobytes())
 
 
-def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, clip_path=None, clip_off=None, filter_ir=None):
-    """Original -> edit speed/pitch -> matched IR or reverb+EQ filter -> optional SFX/accomp artistry -> AAC."""
+def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, clip_path=None, clip_off=None, filter_ir=None, master_char=None, dj_anchor=None):
+    """Original -> edit speed/pitch -> matched IR or reverb+EQ filter -> master char -> full.m4a (normal) + dj.m4a (upgraded)."""
     x = load_audio(src, SR, 2, speed_filter(S, P))
     if filter_ir is not None:
         x = apply_filter_ir(x, filter_ir[0], filter_ir[1])
@@ -1910,22 +2286,71 @@ def render_full(src, S, P, wet, out, target_rms, eq_tilt=0.0, eq_curve=None, cli
             x = apply_eq_curve(x, eq_curve, sr=SR)
         elif eq_tilt < -0.5:
             x = apply_eq_tilt(x, eq_tilt, sr=SR)
+    ref_slice = None
+    x_normal = x
+    x_dj, n_dj = None, 0
+    orig11 = None
+    anc_off, anc_dur = dj_anchor if dj_anchor else (clip_off, 0.0)
     if clip_path is not None and clip_off is not None:
         try:
             clip_st = load_audio(clip_path, SR, 2)
+            anc_off, anc_dur = clip_off, clip_st.shape[1] / SR
             i0 = max(0, int(round(clip_off * SR)))
+            ref_slice = (i0, i0 + clip_st.shape[1])
+            if master_char is None:
+                master_char = measure_master_character(clip_st, x[:, i0:i0 + clip_st.shape[1]], sr=SR)
+            if master_char:
+                x = apply_master_character(x, master_char, sr=SR)
+                x_normal = x
+                log(f"  applied master character: {master_char}")
             res_info = extract_clip_residual(clip_st, x[:, i0:i0 + clip_st.shape[1]], sr=SR)
             if res_info:
-                orig11 = load_audio(src, ASR, 1, speed_filter(S, P))
-                x, _ = apply_residual_artistry(x, orig11, res_info, clip_off, clip_st.shape[1] / SR, sr=SR)
+                orig11 = _downsample_to_asr(x.mean(0), SR)
+                x_dj, n_dj = apply_residual_artistry(x, orig11, res_info, clip_off, anc_dur, sr=SR, include_anchor=True)
+                # Normal version keeps only the clip's own anchor layer (no extra DJ spots)
+                x_normal = x.astype(np.float64).copy()
+                if res_info["kind"] == "accomp":
+                    acc_st = res_info["audio"]
+                    n_a = min(acc_st.shape[1], x_normal.shape[1] - i0)
+                    if i0 >= 0 and n_a > SR:
+                        x_normal[:, i0:i0 + n_a] = _dj_blend_overlay(
+                            x_normal[:, i0:i0 + n_a], acc_st[:, :n_a], sr=SR,
+                            gain=1.0, fade_s=0.35, duck_db=0.0, widen=1.0, hp_fc=160.0,
+                        )
+                elif res_info["kind"] == "sfx":
+                    for ev in res_info["events"]:
+                        i_ev = int(round((clip_off + ev["tClip"]) * SR))
+                        ev_a = ev["audio"]
+                        n_ev = min(ev_a.shape[1], x_normal.shape[1] - i_ev)
+                        if i_ev >= 0 and n_ev > int(0.1 * SR):
+                            x_normal[:, i_ev:i_ev + n_ev] += 0.95 * ev_a[:, :n_ev]
+                x_normal = x_normal.astype(np.float32)
         except Exception as e:
             log("  residual artistry skipped:", e)
-    encode_m4a(x, out, target_rms)
-    return x.shape[1] / SR
+    elif master_char:
+        x = apply_master_character(x, master_char, sr=SR)
+        x_normal = x
+
+    if n_dj == 0:
+        try:
+            if orig11 is None:
+                orig11 = _downsample_to_asr(x_normal.mean(0), SR)
+            x_dj, n_dj = compose_dj_upgrade(x_normal, orig11, sr=SR, anchor_off=anc_off, clip_dur=anc_dur)
+        except Exception as e:
+            log("  dj upgrade skipped:", e)
+
+    dj_path = Path(out).with_name("dj.m4a")
+    dj_path.unlink(missing_ok=True)
+    encode_m4a(x_normal, out, target_rms, ref_slice=ref_slice)
+    if x_dj is not None and n_dj > 0:
+        encode_m4a(x_dj, dj_path, target_rms, ref_slice=ref_slice)
+        log(f"  created DJ mix ({n_dj} upgraded spots)")
+    return x_normal.shape[1] / SR
 
 
 def render_transition(clip_path, src_a, src_b, S_a, P_a, S_b, P_b, off_a, off_b, t_in, t_out, out):
     """Render Full Song A -> exact TikTok clip transition -> Full Song B as 192 kbps AAC."""
+    Path(out).with_name("dj.m4a").unlink(missing_ok=True)
     clip_st = load_audio(clip_path, SR, 2)
     a_st = load_audio(src_a, SR, 2, speed_filter(S_a, P_a))
     b_st = load_audio(src_b, SR, 2, speed_filter(S_b, P_b))
@@ -1937,19 +2362,23 @@ def render_transition(clip_path, src_a, src_b, S_a, P_a, S_b, P_b, off_a, off_b,
 
 
 def render_layered(src, S, P, wet, placements, out, target_rms, anchor_fade_in=0.35, eq_tilt=0.0, eq_curve=None):
-    """Render a self-layered edit across compatible sections of `src`, loudness-matched to the clip."""
+    """Render normal anchor-only full.m4a and multi-section DJ-layered dj.m4a, loudness-matched to the clip."""
     orig_st = load_audio(src, SR, 2, speed_filter(S, P))
-    full = mix_layered(orig_st, placements, sr=SR, wet=wet, anchor_fade_in=anchor_fade_in, eq_tilt=eq_tilt, eq_curve=eq_curve)
-    rms = float(np.sqrt((full ** 2).mean())) or 1.0
-    full = (full * (target_rms / rms)).astype(np.float32)
-    run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
-         "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "192k",
-         str(out)], data=full.T.tobytes())
-    return full.shape[1] / SR
+    anc_only = [p for p in placements if p.get("anchor")] or placements[:1]
+    full_normal = mix_layered(orig_st, anc_only, sr=SR, wet=wet, anchor_fade_in=anchor_fade_in, eq_tilt=eq_tilt, eq_curve=eq_curve)
+    encode_m4a(full_normal, out, target_rms)
+    dj_path = Path(out).with_name("dj.m4a")
+    dj_path.unlink(missing_ok=True)
+    if len(placements) > 1:
+        full_dj = mix_layered(orig_st, placements, sr=SR, wet=wet, anchor_fade_in=anchor_fade_in, eq_tilt=eq_tilt, eq_curve=eq_curve)
+        encode_m4a(full_dj, dj_path, target_rms)
+        log(f"  created DJ mix ({len(placements)} layered sections)")
+    return full_normal.shape[1] / SR
 
 
 def render_megamix(clip_path, seg_specs, seg_files, xf_s, out, target_rms):
     """Render an extended DJ megamix chaining `seg_specs` with bass-swap crossfades as 192 kbps AAC."""
+    Path(out).with_name("dj.m4a").unlink(missing_ok=True)
     full = None
     for spec in seg_specs:
         if spec["type"] == "clip":
@@ -1975,8 +2404,8 @@ def render_megamix(clip_path, seg_specs, seg_files, xf_s, out, target_rms):
     return full.shape[1] / SR
 
 
-def render_dj_extended(clip_path, src, S, P, wet, eq_tilt, off, out, eq_curve=None, filter_ir=None):
-    """Render full `src` (with edit speed/IR or reverb+EQ + residual SFX/accomp artistry) around the TikTok clip."""
+def render_dj_extended(clip_path, src, S, P, wet, eq_tilt, off, out, eq_curve=None, filter_ir=None, master_char=None):
+    """Render full `src` (with edit speed/IR or reverb+EQ + master char + residual SFX/accomp artistry) around the TikTok clip."""
     clip_st = load_audio(clip_path, SR, 2)
     full_st = load_audio(src, SR, 2, speed_filter(S, P))
     if filter_ir is not None:
@@ -1990,19 +2419,35 @@ def render_dj_extended(clip_path, src, S, P, wet, eq_tilt, off, out, eq_curve=No
         elif eq_tilt < -0.5:
             full_st = apply_eq_tilt(full_st, eq_tilt, sr=SR)
     i0 = max(0, int(round(off * SR)))
+    if master_char is None:
+        master_char = measure_master_character(clip_st, full_st[:, i0:i0 + clip_st.shape[1]], sr=SR)
+    if master_char:
+        full_st = apply_master_character(full_st, master_char, sr=SR)
+        log(f"  applied master character (DJ): {master_char}")
     res_info = extract_clip_residual(clip_st, full_st[:, i0:i0 + clip_st.shape[1]], sr=SR)
     full, clip_off = stitch_dj_extended(clip_st, full_st, off, sr=SR)
-    if res_info:
-        try:
-            orig11 = load_audio(src, ASR, 1, speed_filter(S, P))
-            full, extra_n = apply_residual_artistry(full, orig11, res_info, clip_off, clip_st.shape[1] / SR, sr=SR)
-            if extra_n:
-                log(f"  applied {res_info['kind']} artistry to {extra_n} matching spots")
-        except Exception as e:
-            log("  residual artistry skipped:", e)
+    dj_path = Path(out).with_name("dj.m4a")
+    dj_path.unlink(missing_ok=True)
     run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
          "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "192k",
          str(out)], data=full.T.tobytes())
+    full_dj, extra_n = None, 0
+    orig11 = _downsample_to_asr(full.mean(0), SR)
+    if res_info:
+        try:
+            full_dj, extra_n = apply_residual_artistry(full, orig11, res_info, clip_off, clip_st.shape[1] / SR, sr=SR, include_anchor=False)
+        except Exception as e:
+            log("  residual artistry skipped:", e)
+    if extra_n == 0:
+        try:
+            full_dj, extra_n = compose_dj_upgrade(full, orig11, sr=SR, anchor_off=clip_off, clip_dur=clip_st.shape[1] / SR)
+        except Exception as e:
+            log("  dj upgrade skipped:", e)
+    if full_dj is not None and extra_n > 0:
+        run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
+             "-af", "alimiter=limit=0.95:level=false", "-c:a", "aac", "-b:a", "192k",
+             str(dj_path)], data=full_dj.T.tobytes())
+        log(f"  created DJ mix ({extra_n} upgraded spots)")
     return full.shape[1] / SR, clip_off
 
 
@@ -2131,7 +2576,21 @@ def sources(work, rec, info, clip_audio, seen_vids=None, alt_retry=False):
                 yield from best_respeed(close)
 
     def original():
-        for score, cid, ctitle, _ in youtube_candidates(track["subtitle"], track["title"]) if track else []:
+        if not track:
+            return
+        cands, seen_c = [], set()
+        if BOOTLEG_EDIT_RE.search(track.get("title") or "") and abs(S - 1.0) > 0.04:
+            base_t = clean_base_title(track["title"])
+            if base_t and norm(base_t) != norm(track["title"]):
+                for item in youtube_candidates(track["subtitle"], base_t):
+                    if item[1] not in seen_c:
+                        cands.append(item)
+                        seen_c.add(item[1])
+        for item in youtube_candidates(track["subtitle"], track["title"]):
+            if item[1] not in seen_c:
+                cands.append(item)
+                seen_c.add(item[1])
+        for score, cid, ctitle, _ in cands:
             check_cancel()
             try:
                 f = download_youtube(cid, work)
@@ -2187,10 +2646,12 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild, seen_vids=Non
             dm = rec["djMix"]
             src = download_youtube(rec["youtubeId"], work)
             step(tid, 3)
+            mf_dj = measure_matched_filter(work / "clip.mp3", src, rec["speed"], rec["pitch"], dm["off"]) if rec.get("matchedFilter") else None
             duration, _ = render_dj_extended(
-                work / "clip.mp3", src, rec["speed"], rec["pitch"],
-                rec.get("reverb") or 0.0, rec.get("eqTilt") or 0.0, dm["off"],
-                work / "full.m4a", eq_curve=rec.get("eqCurve"),
+                work / "clip.mp3", src, mf_dj["speed"] if mf_dj else rec["speed"], mf_dj["pitch"] if mf_dj else rec["pitch"],
+                rec.get("reverb") or 0.0, rec.get("eqTilt") or 0.0, mf_dj["off"] if mf_dj else dm["off"],
+                work / "full.m4a", eq_curve=None if mf_dj else rec.get("eqCurve"),
+                filter_ir=(mf_dj["ir"], mf_dj["n_pre"]) if mf_dj else None,
             )
             src.unlink(missing_ok=True)
             return {"fullDuration": round(duration, 2), "note": ""}
@@ -2245,8 +2706,10 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild, seen_vids=Non
                 out["matchedFilter"] = False
         duration = render_full(src, s_use, p_use, w_use, work / "full.m4a", clip_rms,
                                eq_tilt=rec.get("eqTilt") or 0.0, eq_curve=eq_use,
-                               clip_path=work / "clip.mp3", clip_off=out.get("clipOffset", rec.get("clipOffset")),
-                               filter_ir=(mf["ir"], mf["n_pre"]) if mf else None)
+                               clip_path=work / "clip.mp3" if rec.get("kind") != "upload" else None,
+                               clip_off=off_use if rec.get("kind") != "upload" else None,
+                               filter_ir=(mf["ir"], mf["n_pre"]) if mf else None,
+                               dj_anchor=(off_use, len(clip_audio) / ASR) if off_use is not None else None)
         src.unlink(missing_ok=True)
         out["fullDuration"] = round(duration, 2)
         if rec.get("closest"):  # the user asked for the closest version despite the failed sound check
@@ -2343,7 +2806,8 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild, seen_vids=Non
             eq_curve = _measure_edit_eq(work / "clip.mp3", src, S, P, offset) if kind != "upload" else None
         duration = render_full(src, S, P, wet, work / "full.m4a", clip_rms, eq_tilt=eq_tilt, eq_curve=eq_curve,
                                clip_path=work / "clip.mp3" if kind != "upload" else None,
-                               clip_off=offset if kind != "upload" else None, filter_ir=filter_ir)
+                               clip_off=offset if kind != "upload" else None, filter_ir=filter_ir,
+                               dj_anchor=(offset, len(clip_audio) / ASR) if conf >= 4 else None)
         src.unlink(missing_ok=True)
         names = {}
         if kind == "respeed":  # a different song than Shazam named: take its name from the upload
@@ -2374,7 +2838,8 @@ def make_full(tid, work, rec, clip_audio, clip_rms, info, rebuild, seen_vids=Non
             eq_curve = _measure_edit_eq(work / "clip.mp3", src, S, P, offset) if kind != "upload" else None
         duration = render_full(src, S, P, wet, work / "full.m4a", clip_rms, eq_tilt=eq_tilt, eq_curve=eq_curve,
                                clip_path=work / "clip.mp3" if kind != "upload" else None,
-                               clip_off=offset if kind != "upload" else None, filter_ir=filter_ir)
+                               clip_off=offset if kind != "upload" else None, filter_ir=filter_ir,
+                               dj_anchor=(offset, len(clip_audio) / ASR) if conf >= 4 else None)
         src.unlink(missing_ok=True)
         label = ("Official release" + (f" · {version_tag(rec['_track']['title'])}" if version_tag(rec["_track"]["title"]) else "")) if (kind == "release" and wet == 0 and not mf) else recreated_label(S, P, wet, matched_filter=bool(mf))
         if kind == "release" and (wet > 0 or mf):
@@ -2929,11 +3394,19 @@ def make_dj_extended(tid, work, rec, clip_path, clip_audio, hit, closest):
                     continue
                 seg = dry[int(off * ASR): int(off * ASR) + len(clip_audio)]
                 wet, _ = estimate_reverb(clip_audio, seg)
-                eq_curve = _measure_edit_eq(clip_path, f, rS, rS, off)
+                mf_dj = measure_matched_filter(clip_path, f, rS, rS, off)
+                if mf_dj:
+                    rS, off = mf_dj["speed"], mf_dj["off"]
+                    eq_curve = None
+                    filter_ir_dj = (mf_dj["ir"], mf_dj["n_pre"])
+                else:
+                    filter_ir_dj = None
+                    eq_curve = _measure_edit_eq(clip_path, f, rS, rS, off)
                 step(tid, 3)
                 log(f"  dj-integrating clip into full song {ytitle} (@ {rS:.3f}x, offset {off:.1f}s)...")
                 duration, clip_off = render_dj_extended(
-                    clip_path, f, rS, rS, wet, 0.0, off, work / "full.m4a", eq_curve=eq_curve,
+                    clip_path, f, rS, rS, wet, 0.0, off, work / "full.m4a",
+                    eq_curve=eq_curve, filter_ir=filter_ir_dj,
                 )
                 full11 = load_audio(work / "full.m4a", ASR, 1)
                 sim, chk_off = clip_match(clip_audio, full11)
@@ -2948,10 +3421,11 @@ def make_dj_extended(tid, work, rec, clip_path, clip_audio, hit, closest):
                     "label": label,
                     "youtubeId": vid,
                     "youtubeTitle": ytitle,
-                    "speed": round(rS, 4),
-                    "pitch": round(rS, 4),
+                    "speed": round(rS, 6),
+                    "pitch": round(rS, 6),
                     "reverb": wet,
                     "eqCurve": eq_curve,
+                    "matchedFilter": bool(mf_dj),
                     "clipOffset": chk_off,
                     "partStart": round(part[0], 2),
                     "partEnd": round(part[1], 2),
@@ -3002,6 +3476,9 @@ def process(tid, mode):
         if rebuild and not rec.get("closest") and is_loop_upload(rec.get("youtubeTitle")):
             log("  old rebuild was a loop/snippet upload; re-searching...")
             rebuild = False
+        if rebuild and not rec.get("closest") and is_respeed_bootleg(rec.get("youtubeTitle"), rec.get("speed") or 1.0):
+            log("  old rebuild was re-speeding a slowed/reverb bootleg upload; re-searching for clean master...")
+            rebuild = False
         if rebuild:
             if not (work / "cover.jpg").exists():
                 save_cover(cover_urls_for(rec, info), work / "cover.jpg")
@@ -3015,7 +3492,7 @@ def process(tid, mode):
                 else:
                     log(f"  rebuild verified: match {sim_rb:.3f}")
         if not rebuild:
-            for k in ("youtubeId", "youtubeTitle", "reverb", "eqTilt", "eqCurve", "matchedFilter", "clipOffset", "partStart", "partEnd", "note", "closest", "transition", "layered", "megamix", "djMix"):  # fresh search
+            for k in ("youtubeId", "youtubeTitle", "reverb", "eqTilt", "eqCurve", "matchedFilter", "masterChar", "clipOffset", "partStart", "partEnd", "note", "closest", "transition", "layered", "megamix", "djMix"):  # fresh search
                 rec.pop(k, None)
             step(tid, 1)
             hit = identify(clip, work)
@@ -3099,7 +3576,7 @@ def process(tid, mode):
         update(tid, status="failed", error=f"Something went wrong on the PC: {e}")
     finally:
         for f in work.glob("*"):
-            if f.name not in ("clip.mp3", "full.m4a", "cover.jpg"):
+            if f.name not in ("clip.mp3", "full.m4a", "dj.m4a", "cover.jpg"):
                 f.unlink(missing_ok=True)
         r = library.get(tid) or {}
         log(f"done {tid}: {r.get('status', 'deleted')} {r.get('label', '')}")
@@ -3134,7 +3611,7 @@ def worker():
 
 def files_of(tid):
     d = JOBS / tid
-    return {k: (d / f).stat().st_size for k, f in (("clip", "clip.mp3"), ("full", "full.m4a"), ("cover", "cover.jpg"))
+    return {k: (d / f).stat().st_size for k, f in (("clip", "clip.mp3"), ("full", "full.m4a"), ("dj", "dj.m4a"), ("cover", "cover.jpg"))
             if (d / f).exists()}
 
 
@@ -3144,7 +3621,7 @@ def public(rec):
 
 # ---------------------------------------------------------------- HTTP API
 
-FILES = {"clip": ("clip.mp3", "audio/mpeg"), "full": ("full.m4a", "audio/mp4"), "cover": ("cover.jpg", "image/jpeg")}
+FILES = {"clip": ("clip.mp3", "audio/mpeg"), "full": ("full.m4a", "audio/mp4"), "dj": ("dj.m4a", "audio/mp4"), "cover": ("cover.jpg", "image/jpeg")}
 
 
 class Api(BaseHTTPRequestHandler):
@@ -3520,6 +3997,27 @@ def selftest():
         {"title": "Tayi Shiru", "subtitle": "Abba Jinjina"}, 1.05,
     )
     assert "lancey or lancey edit" in sq_multi and sq_multi.index("lancey or lancey edit") < sq_multi.index("Lancey"), sq_multi
+    assert extract_filter_ir(syn_st[:, 10 * ASR: 26 * ASR], filt_st, 10.0, sr=ASR) is None
+    assert clean_base_title("Wine Pon you Super Slowed + Reverb") == "Wine Pon you"
+    assert is_respeed_bootleg("Doja cat - Wine Pon you Super Slowed + Reverb", 1.3235)
+    assert not is_respeed_bootleg("Lancey Faux - Lancey or Lancey (slowed x guitar remix + intro)", 1.052)
+    assert not is_respeed_bootleg("Doja Cat - Wine Pon You (Official Audio)", 0.90)
+    bl = _dj_blend_overlay(syn_st[:, : 8 * ASR], syn_st[:, 10 * ASR: 18 * ASR], sr=ASR, gain=0.85, duck_db=5.5)
+    assert bl.shape == (2, 8 * ASR) and np.all(np.isfinite(bl))
+    sub_in = float(np.sqrt(np.mean((syn_st[:, : 8 * ASR] - highpass_stereo(syn_st[:, : 8 * ASR], sr=ASR, fc=190.0)) ** 2)))
+    sub_out = float(np.sqrt(np.mean((bl - highpass_stereo(bl, sr=ASR, fc=190.0)) ** 2)))
+    assert abs(sub_out - sub_in) / (sub_in + 1e-9) < 0.15
+    stereo_src = np.stack([music[: 10 * ASR], 0.75 * music[: 10 * ASR] + 0.25 * other[: 10 * ASR]]).astype(np.float32)
+    assert measure_master_character(stereo_src, stereo_src, sr=ASR) is None
+    wide_st = apply_master_character(stereo_src, {"width": 1.65, "punchDb": 0.0}, sr=ASR)
+    mc_w = measure_master_character(wide_st, stereo_src, sr=ASR)
+    assert mc_w is not None and mc_w["width"] >= 1.30, mc_w
+    out_anc, n_acc_add = apply_residual_artistry(syn_st, music, res_acc, 10.0, 10.0, sr=ASR, include_anchor=True)
+    assert np.all(np.isfinite(out_anc)) and out_anc.shape == syn_st.shape
+    noise_st = np.random.default_rng(11).normal(0, 0.05, (2, 50 * ASR)).astype(np.float32)
+    dj_n, dj_cnt = compose_dj_upgrade(noise_st, noise_st.mean(0), sr=ASR)
+    assert dj_n is None and dj_cnt == 0
+    assert "dj" in FILES
     print("selftest ok")
 
 

@@ -37,5 +37,5 @@ export const setKV = (key, value) => tx("kv", "readwrite", (s) => s.put(value, k
 
 export async function deleteTrack(id) {
   await tx("tracks", "readwrite", (s) => s.delete(id));
-  await tx("blobs", "readwrite", (s) => ["clip", "full", "cover"].forEach((k) => s.delete(`${id}:${k}`)));
+  await tx("blobs", "readwrite", (s) => ["clip", "full", "dj", "cover"].forEach((k) => s.delete(`${id}:${k}`)));
 }

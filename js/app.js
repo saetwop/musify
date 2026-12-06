@@ -58,7 +58,7 @@ function icon(name) {
 
 const fmt = (s) => (Number.isFinite(s) && s >= 0 ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "0:00");
 const mb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`);
-const bytesOf = (t) => (t.clipBytes || 0) + (t.fullBytes || 0) + (t.coverBytes || 0);
+const bytesOf = (t) => (t.clipBytes || 0) + (t.fullBytes || 0) + (t.djBytes || 0) + (t.coverBytes || 0);
 const current = () => S.tracks.find((t) => t.id === S.currentId);
 const byId = (id) => S.tracks.find((t) => t.id === id);
 const playable = (t) => t.hasClip || t.hasFull || (t.streamUrl && Date.now() < (t.streamExpires || 0));
@@ -356,7 +356,9 @@ function jump(t) {
 }
 
 async function sourceFor(t, ver) {
-  const full = ver === "full" && t.hasFull && (await blobUrl(t, "full"));
+  const dj = ver === "dj" && t.hasDj && (await blobUrl(t, "dj"));
+  if (dj) return { url: dj, ver: "dj" };
+  const full = (ver === "full" || ver === "dj") && t.hasFull && (await blobUrl(t, "full"));
   if (full) return { url: full, ver: "full" };
   const clip = t.hasClip && (await blobUrl(t, "clip"));
   if (clip) return { url: clip, ver: "clip" };
@@ -375,14 +377,14 @@ async function artworkFor(t) {
 async function playTrack(id, { ver, at = 0, autoplay = true, open = false, from = null } = {}) {
   const t = S.tracks.find((x) => x.id === id);
   if (!t) return;
-  const want = ver || (t.hasFull && t.prefer !== "clip" ? "full" : "clip");
+  const want = ver || (t.prefer === "dj" && t.hasDj ? "dj" : t.hasFull && t.prefer !== "clip" ? "full" : "clip");
   const src = await sourceFor(t, want);
   if (!src) {
     toast(S.pc === "on" ? "Still saving this one. Try again in a moment." : "This clip's link expired. Turn your PC on to save it.");
     return;
   }
   const prev = current();
-  if (prev && prev.id !== id) { dropUrl(prev, "clip"); dropUrl(prev, "full"); }
+  if (prev && prev.id !== id) { dropUrl(prev, "clip"); dropUrl(prev, "full"); dropUrl(prev, "dj"); }
   S.currentId = id;
   S.ver = src.ver;
   DB.setKV("current", id);
@@ -472,13 +474,17 @@ function step(dir) {
   playTrack(i < 0 ? ids[0] : ids[(i + dir + ids.length) % ids.length]);
 }
 
-/** Switch clip <-> full and land on the same moment of the song. */
+/** Switch clip <-> full <-> dj and land on the same moment of the song. */
 function switchVersion(ver) {
   const t = current();
   if (!t || ver === S.ver) return;
   const off = t.clipOffset;
   let at = 0;
-  if (off != null) at = ver === "full" ? off + audio.currentTime : Math.max(0, audio.currentTime - off);
+  if (S.ver !== "clip" && ver !== "clip") {
+    at = audio.currentTime;
+  } else if (off != null) {
+    at = ver === "clip" ? Math.max(0, audio.currentTime - off) : off + audio.currentTime;
+  }
   if (ver === "clip" && t.clipDuration && at > t.clipDuration) at = 0;
   patch(t, { prefer: ver });
   playTrack(t.id, { ver, at, autoplay: !audio.paused });
@@ -503,7 +509,7 @@ function renderMini() {
   if (!t) return;
   $("miniArt").replaceWith(Object.assign(artEl(t, "art-sm"), { id: "miniArt" }));
   $("miniTitle").textContent = t.title;
-  $("miniSub").textContent = [t.artist, S.ver === "full" ? "Full song" : "TikTok clip"].filter(Boolean).join(" · ");
+  $("miniSub").textContent = [t.artist, S.ver === "dj" ? "DJ mix" : S.ver === "full" ? "Full song" : "TikTok clip"].filter(Boolean).join(" · ");
 }
 
 // ---------------------------------------------------------------- now playing
@@ -525,11 +531,13 @@ function renderNowPlaying() {
   $("npArtist").textContent = t.artist || "";
   // full song present: version switch; being made: the line of stations; otherwise: Find full song
   const vers = $("versions");
-  vers.hidden = !t.hasFull;
+  vers.hidden = !(t.hasFull || t.hasDj);
+  vers.classList.toggle("has-dj", !!t.hasDj);
   vers.querySelectorAll("button").forEach((b) => {
-    const isFull = b.dataset.ver === "full";
-    b.disabled = isFull ? !t.hasFull : !(t.hasClip || t.streamUrl);
-    b.setAttribute("aria-checked", String(b.dataset.ver === S.ver));
+    const v = b.dataset.ver;
+    if (v === "dj") b.hidden = !t.hasDj;
+    b.disabled = v === "dj" ? !t.hasDj : v === "full" ? !t.hasFull : !(t.hasClip || t.streamUrl);
+    b.setAttribute("aria-checked", String(v === S.ver));
   });
   const label = findLabel(t);
   $("findWrap").hidden = !label;
@@ -539,9 +547,10 @@ function renderNowPlaying() {
     $("npMaking").replaceWith(Object.assign(makingLine(t, true), { id: "npMaking" }));
     $("findStep").textContent = stepText(t);
   }
-  $("editLine").textContent = S.ver === "full" ? t.label || "Full song" : "Original TikTok sound";
-  $("editLine").classList.toggle("is-clip", S.ver !== "full");
-  const part = S.ver === "full" && t.clipOffset != null;
+  const djLabel = !t.label || /dj|layered/i.test(t.label) ? (t.label || "DJ mix") : `DJ mix · ${t.label}`;
+  $("editLine").textContent = S.ver === "dj" ? djLabel : S.ver === "full" ? t.label || "Full song" : "Original TikTok sound";
+  $("editLine").classList.toggle("is-clip", S.ver === "clip");
+  const part = S.ver !== "clip" && t.clipOffset != null;
   $("toClip").hidden = !part;
   const [p0, p1] = partOf(t);
   $("toClip").setAttribute("aria-label", `Jump to the TikTok part, at ${fmt(p0)}`);
@@ -686,9 +695,14 @@ function trackMenu(t) {
     ? { label: "Pause", icon: "pause", run: () => audio.pause() }
     : { label: "Play", icon: "play", run: () => (isCur && audio.src ? audio.play().catch(() => {}) : playTrack(t.id)) });
   if (t.hasFull && (t.hasClip || t.streamUrl)) {
-    const other = isCur && S.ver === "full" ? "clip" : "full";
+    const other = isCur && S.ver !== "clip" ? "clip" : "full";
     items.push({ label: other === "full" ? "Play full song" : "Play TikTok clip", icon: "note",
       run: () => (isCur ? switchVersion(other) : (patch(t, { prefer: other }), playTrack(t.id, { ver: other }))) });
+  }
+  if (t.hasDj) {
+    const targetVer = isCur && S.ver === "dj" ? "full" : "dj";
+    items.push({ label: targetVer === "dj" ? "Play DJ mix" : "Play normal full song", icon: "shuffle",
+      run: () => (isCur ? switchVersion(targetVer) : (patch(t, { prefer: targetVer }), playTrack(t.id, { ver: targetVer }))) });
   }
   items.push({ label: "About this version", icon: "more", run: () => (isCur ? openNowPlaying() : playTrack(t.id, { open: true, autoplay: false })) });
   if (findLabel(t)) items.push({ label: findLabel(t), icon: "search", run: () => findFull(t) });
@@ -713,10 +727,12 @@ function pickFullFile(t) {
     const duration = await new Promise((r) => { probe.onloadedmetadata = () => r(probe.duration); probe.onerror = () => r(null); });
     URL.revokeObjectURL(probe.src);
     if (!duration) return toast("That file isn't audio this phone can play");
-    if (t.id === S.currentId && S.ver === "full") await switchVersion("clip");
+    if (t.id === S.currentId && S.ver !== "clip") await switchVersion("clip");
     dropUrl(t, "full");
+    dropUrl(t, "dj");
+    await DB.deleteBlob(`${t.id}:dj`);
     await DB.putBlob(`${t.id}:full`, file);
-    await patch(t, { hasFull: true, fullBytes: file.size, fullDuration: duration, fullCleared: false, kind: "own",
+    await patch(t, { hasFull: true, fullBytes: file.size, hasDj: false, djBytes: 0, fullDuration: duration, fullCleared: false, kind: "own",
       label: "Your file", clipOffset: null, partStart: null, partEnd: null, youtubeId: null, youtubeTitle: null,
       closest: false, note: "", prefer: "full" });
     await enforceCap();
@@ -853,7 +869,7 @@ async function deleteSong(t, message = "Deleted") {
     DB.setKV("current", null);
     closeNowPlaying();
   }
-  dropUrl(t, "clip"); dropUrl(t, "full"); dropUrl(t, "cover");
+  dropUrl(t, "clip"); dropUrl(t, "full"); dropUrl(t, "dj"); dropUrl(t, "cover");
   S.tracks = S.tracks.filter((x) => x !== t);
   await DB.deleteTrack(t.id);
   if (S.playlists.some((p) => p.ids.includes(t.id))) {
@@ -868,10 +884,12 @@ async function deleteSong(t, message = "Deleted") {
 }
 
 async function removeFull(t, quiet = false) {
-  if (t.id === S.currentId && S.ver === "full") await switchVersion("clip");
+  if (t.id === S.currentId && S.ver !== "clip") await switchVersion("clip");
   dropUrl(t, "full");
+  dropUrl(t, "dj");
   await DB.deleteBlob(`${t.id}:full`);
-  await patch(t, { hasFull: false, fullBytes: 0, fullCleared: true });
+  await DB.deleteBlob(`${t.id}:dj`);
+  await patch(t, { hasFull: false, fullBytes: 0, hasDj: false, djBytes: 0, fullCleared: true });
   if (!quiet) toast("Full song removed. The clip stays.");
   renderAll();
 }
@@ -910,10 +928,12 @@ async function enforceCap(capBytes = S.settings.capMB * 1e6) {
   for (const v of victims) {
     if (total <= capBytes) break;
     dropUrl(v, "full");
+    dropUrl(v, "dj");
     await DB.deleteBlob(`${v.id}:full`);
-    total -= v.fullBytes || 0;
-    freed += v.fullBytes || 0;
-    await patch(v, { hasFull: false, fullBytes: 0, fullCleared: true });
+    await DB.deleteBlob(`${v.id}:dj`);
+    total -= (v.fullBytes || 0) + (v.djBytes || 0);
+    freed += (v.fullBytes || 0) + (v.djBytes || 0);
+    await patch(v, { hasFull: false, fullBytes: 0, hasDj: false, djBytes: 0, fullCleared: true });
   }
   return freed;
 }
@@ -923,16 +943,18 @@ async function freeUp() {
   let freed = 0;
   for (const t of S.tracks.filter((x) => x.hasFull && x.id !== S.currentId && (x.lastPlayed || x.addedAt) < twoWeeksAgo)) {
     dropUrl(t, "full");
+    dropUrl(t, "dj");
     await DB.deleteBlob(`${t.id}:full`);
-    freed += t.fullBytes || 0;
-    await patch(t, { hasFull: false, fullBytes: 0, fullCleared: true });
+    await DB.deleteBlob(`${t.id}:dj`);
+    freed += (t.fullBytes || 0) + (t.djBytes || 0);
+    await patch(t, { hasFull: false, fullBytes: 0, hasDj: false, djBytes: 0, fullCleared: true });
   }
   toast(freed ? `Freed ${mb(freed)}` : "Nothing to clear: every full song was played in the last 2 weeks");
   renderAll();
 }
 
 function renderStorage() {
-  const full = S.tracks.reduce((n, t) => n + (t.fullBytes || 0), 0);
+  const full = S.tracks.reduce((n, t) => n + (t.fullBytes || 0) + (t.djBytes || 0), 0);
   const rest = S.tracks.reduce((n, t) => n + (t.clipBytes || 0) + (t.coverBytes || 0), 0);
   const cap = S.settings.capMB * 1e6;
   $("mFull").style.width = `${Math.min(100, (full / cap) * 100)}%`;
@@ -961,7 +983,7 @@ async function collect(base, t, job) {
   meta.note = job.note || "";
   await patch(t, { ...meta, status: "saving", step: 4 });
   renderAll();
-  for (const kind of ["cover", "clip", "full"]) {
+  for (const kind of ["cover", "clip", "full", "dj"]) {
     if (!job.files?.[kind]) continue; // a newer clip from the PC replaces the old one
     const blob = await PC.file(base, t.id, kind);
     await DB.putBlob(`${t.id}:${kind}`, blob);
@@ -970,6 +992,12 @@ async function collect(base, t, job) {
     if (kind === "cover") changes.aura = (await auraFromBlob(blob).catch(() => null)) || auraFromId(t.id);
     if (kind === "full") changes.fullCleared = false;
     await patch(t, changes);
+  }
+  if (job.files?.full && !job.files?.dj && t.hasDj) {
+    dropUrl(t, "dj");
+    await DB.deleteBlob(`${t.id}:dj`);
+    await patch(t, { hasDj: false, djBytes: 0 });
+    if (t.id === S.currentId && S.ver === "dj" && t.hasFull) await switchVersion("full");
   }
   // The Shortcut's link is the post's sound; the PC's clip is the video's own audio (every layer). Switch to it now, in place.
   if (job.files?.clip && t.id === S.currentId && S.ver === "clip") {
@@ -1232,7 +1260,7 @@ async function start() {
   if (last && S.tracks.some((t) => t.id === last)) {
     S.currentId = last;
     const t = current();
-    S.ver = t.hasFull && t.prefer !== "clip" ? "full" : "clip";
+    S.ver = t.prefer === "dj" && t.hasDj ? "dj" : t.hasFull && t.prefer !== "clip" ? "full" : "clip";
     applyAura(t);
     const src = await sourceFor(t, S.ver);
     if (src) { audio.src = src.url; audio.loop = S.settings.repeat === "one"; }
